@@ -1,0 +1,35 @@
+name: Gold Run Pro
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "once, test, atau backtest"
+        default: "once"
+
+concurrency:
+  group: goldrun
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/cache@v4
+        with:
+          path: |
+            state.json
+            news.json
+          key: goldrun-${{ github.run_id }}
+          restore-keys: goldrun-
+      - run: pip install matplotlib
+      - run: python -u goldrun.py --${{ inputs.mode || 'once' }}
+        env:
+          TWELVEDATA_API_KEY: ${{ secrets.TWELVEDATA_API_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.FUND_BOT_TOKEN }}
+          TELEGRAM_CHAT_IDS: ${{ secrets.FUND_CHAT_IDS }}
