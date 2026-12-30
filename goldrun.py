@@ -145,9 +145,14 @@ def analyze(c, losses=0, news_block=None, now=None):
         return stop("8 Risiko", "modal terlalu kecil untuk SL ini")
     why = [k.split(" ", 1)[1] for k, v in votes.items() if v]
     cancel = entry - s * sl_dist
+    wide = c[-120:]
+    support = max((x for x in swings(wide, "l", min) if x < p), default=min(x["l"] for x in wide))
+    resistance = min((x for x in swings(wide, "h", max) if x > p), default=max(x["h"] for x in wide))
     return {
         "type": side + "_LIMIT", "s": s, "entry": round(entry, 2),
         "sl": round(entry - s * sl_dist, 2), "tp": round(entry + s * sl_dist * RR, 2),
+        "tp2": round(entry + s * sl_dist * 2.0, 2),
+        "support": round(support, 2), "resistance": round(resistance, 2),
         "lot": lot, "score": n, "price": p, "t": last["t"], "status": "PENDING",
         "reason": f"{side} di area pullback; " + ", ".join(why) + f" (RSI {r:.0f})",
         "do": f"harga {'turun' if up else 'naik'} ke {entry:.2f} sebelum {wib(now + EXPIRY * 300)}",
@@ -221,24 +226,47 @@ def telegram(text, png=None):
     print(text)
 
 
-def chart(o, c):
+def chart(o, c, title="SCALP"):
     """Gambar dan teks dibuat dari objek order yang SAMA."""
     try:
         import matplotlib
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt
-        fig, ax = plt.subplots(figsize=(8, 5))
-        for i, x in enumerate(c[-60:]):
-            col = "green" if x["c"] >= x["o"] else "red"
+        bg, gold, green, red, grey = "#0f131a", "#e8c15a", "#2fd18a", "#f0524f", "#9aa4b2"
+        fig, (ax, rx) = plt.subplots(2, 1, figsize=(7.2, 10), facecolor=bg,
+                                     gridspec_kw={"height_ratios": [4, 1]})
+        view, start = c[-60:], len(c) - len(c[-60:])
+        for p in (ax, rx):
+            p.set_facecolor(bg)
+            p.tick_params(colors=grey)
+            p.yaxis.tick_right()
+            p.set_xlim(-1, 78)
+            p.set_xticks([])
+        for i, x in enumerate(view):
+            col = "#26a69a" if x["c"] >= x["o"] else red
             ax.vlines(i, x["l"], x["h"], color=col, lw=1)
             ax.vlines(i, min(x["o"], x["c"]), max(x["o"], x["c"]), color=col, lw=4)
-        for k, col in (("entry", "orange"), ("sl", "red"), ("tp", "green")):
-            ax.axhline(o[k], color=col, ls="--")
-            ax.text(61, o[k], f"{k.upper()} {o[k]:.2f}", color=col, va="center")
-        ax.set_xlim(-1, 74)
-        ax.set_title(f"{o['type']} XAUUSD M5 | {wib(o['t'] + 300)}")
+        a = abs(o["entry"] - o["sl"]) * 0.15
+        ax.axhspan(o["entry"] - a, o["entry"] + a, color=gold, alpha=.25)
+        ax.axhspan(*sorted((o["entry"], o["sl"])), color=red, alpha=.12)
+        ax.axhspan(*sorted((o["tp"], o["tp2"])), color=green, alpha=.15)
+        for name, key, col in (("ENTRY", "entry", gold), ("SL", "sl", red), ("TP1", "tp", green),
+                               ("TP2", "tp2", green), ("SUPPORT", "support", "#58a6ff"),
+                               ("RESISTANCE", "resistance", "#c58af9")):
+            sr = key in ("support", "resistance")
+            ax.axhline(o[key], color=col, lw=1.2, ls=":" if sr else "--")
+            ax.text(1 if sr else 61, o[key], f"{name} {o[key]:.2f}", va="center", fontsize=8,
+                    color="black", bbox={"fc": col, "ec": "none", "pad": 2})
+        ax.set_title(f"GOLD RUN | XAUUSD M5 | {title} {o['type'].replace('_', ' ')}\n"
+                     f"Skor {o['score']}/5 | {wib(o['t'] + 300)}", color=gold, weight="bold")
+        rx.plot([rsi(c[:start + i + 1]) for i in range(len(view))], color="#58a6ff")
+        for y in (30, 50, 70):
+            rx.axhline(y, color=grey, lw=.6, ls="--")
+        rx.set_ylim(0, 100)
+        rx.set_ylabel("RSI (14)", color=grey)
+        fig.tight_layout()
         buf = io.BytesIO()
-        fig.savefig(buf, format="png", dpi=130)
+        fig.savefig(buf, format="png", dpi=120, facecolor=bg)
         plt.close(fig)
         return buf.getvalue()
     except Exception as ex:
@@ -246,11 +274,26 @@ def chart(o, c):
         return None
 
 
+def next_news(events, now):
+    up = sorted((e for e in events if e["t"] > now and e["impact"] in ("High", "Medium")),
+                key=lambda e: e["t"])[:3]
+    if not up:
+        return "Tidak ada news USD High/Medium lagi di kalender minggu ini."
+    return "\n".join(f"• {wib(e['t'])}: {e['title']} ({e['impact']})" for e in up)
+
+
 def message(o):
-    return (f"📌 {o['type']} XAUUSD M5 (skor {o['score']}/5)\n"
-            f"Harga: {o['price']:.2f}\nEntry: {o['entry']:.2f}\nSL: {o['sl']:.2f}\nTP: {o['tp']:.2f}\n"
-            f"Lot: {o['lot']:.2f} (risiko maks ±{RISK_PCT}%)\n\nAlasan: {o['reason']}\n"
-            f"✅ Entry jika: {o['do']}\n⛔ Jangan entry jika: {o['dont']}")
+    """Ringkas: caption foto Telegram maksimal 1024 karakter."""
+    buy = o["s"] == 1
+    return (f"📌 {o['type'].replace('_', ' ')} XAUUSD M5 (skor {o['score']}/5)\n"
+            f"🟡 Entry: {o['entry']:.2f}\n🔴 SL: {o['sl']:.2f}\n"
+            f"🟢 TP1: {o['tp']:.2f}\n🟢 TP2: {o['tp2']:.2f}\n"
+            f"Support: {o['support']:.2f} | Resistance: {o['resistance']:.2f}\n"
+            f"Lot: {o['lot']:.2f}\n"
+            f"{'Sell' if buy else 'Buy'} limit: tidak aktif (tren {'naik' if buy else 'turun'})\n\n"
+            f"Alasan: {o['reason']}\n"
+            f"✅ Entry harus: {o['do']}\n⛔ Jangan entry jika: {o['dont']}\n"
+            "Di TP1: tutup sebagian, geser SL ke entry.")
 
 
 # ---------------- loop utama ----------------
@@ -322,6 +365,7 @@ def live(once=False):
                         if new:
                             st["order"] = new
                             telegram(message(new), chart(new, c))
+                            telegram("📅 News USD berikutnya:\n" + next_news(events, now))
                     save(st)
         except Exception as ex:
             print("[ERROR]", type(ex).__name__, ex)
@@ -357,6 +401,12 @@ if __name__ == "__main__":
     if "--test" in sys.argv:
         telegram("✅ Tes Gold Run Pro: bot Telegram terhubung.")
         c = fetch_candles()
-        telegram(f"✅ Data XAUUSD masuk: {c[-1]['c']:.2f} ({wib(c[-1]['t'] + 300)})")
+        p, a = c[-1]["c"], atr(c)
+        demo = {"type": "BUY_LIMIT", "s": 1, "score": 0, "t": c[-1]["t"], "lot": 0.01,
+                "entry": p - a, "sl": p - a - 3.0, "tp": p - a + 3.6, "tp2": p - a + 6.0,
+                "support": min(x["l"] for x in c[-120:]), "resistance": max(x["h"] for x in c[-120:])}
+        telegram(f"✅ Data XAUUSD masuk: {p:.2f}. CONTOH TAMPILAN, BUKAN SINYAL.",
+                 chart(demo, c, "CONTOH"))
+        telegram("📅 News USD berikutnya:\n" + next_news(load_news(), time.time()))
     else:
         backtest() if "--backtest" in sys.argv else live("--once" in sys.argv)
