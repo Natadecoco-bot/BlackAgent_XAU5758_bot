@@ -12,7 +12,8 @@ from pathlib import Path
 PIP = 0.10                     # 1 pip = 0.10 USD
 EQUITY = float(os.getenv("ACCOUNT_EQUITY") or "1000")
 RISK_PCT = 1.0
-RR = 1.2
+RR = 0.7                        # TP1 mode Scalping
+RR_BO = 1.5                     # TP mode Breakout
 SL_MIN, SL_MAX = 25, 60        # pips
 SPREAD = float(os.getenv("SPREAD_PIPS") or "4.0")
 EXPIRY = 3                     # order hangus setelah 3 candle (15 menit)
@@ -310,7 +311,7 @@ def telegram(text, png=None):
     print(text)
 
 
-def chart(o, c, title="SCALP"):
+def chart(o, c, title=""):
     """Gambar dan teks dibuat dari objek order yang SAMA."""
     try:
         import matplotlib
@@ -341,8 +342,8 @@ def chart(o, c, title="SCALP"):
             ax.axhline(o[key], color=col, lw=1.2, ls=":" if sr else "--")
             ax.text(1 if sr else 61, o[key], f"{name} {o[key]:.2f}", va="center", fontsize=8,
                     color="black", bbox={"fc": col, "ec": "none", "pad": 2})
-        ax.set_title(f"GOLD RUN | XAUUSD M5 | {title} {o['type'].replace('_', ' ')}\n"
-                     f"Skor {o['score']}/5 | {wib(o['t'] + 300)}", color=gold, weight="bold")
+        ax.set_title(f"{title}SINYAL MASUK MODE: {o.get('mode', 'Scalping').upper()}\n"
+                     f"XAUUSD M5 | {o['type'].replace('_', ' ')} | {wib(o['t'] + 300)}", color=gold, weight="bold")
         rx.plot([rsi(c[:start + i + 1]) for i in range(len(view))], color="#58a6ff")
         for y in (30, 50, 70):
             rx.axhline(y, color=grey, lw=.6, ls="--")
@@ -366,10 +367,50 @@ def next_news(events, now):
     return "\n".join(f"• {wib(e['t'])}: {e['title']} ({e['impact']})" for e in up)
 
 
+def breakout_signal(c, now):
+    """Aturan sama dengan uji: ikut close M5 pertama yang keluar range 1 jam pertama sesi."""
+    last = c[-1]
+    local = last["t"] + 7 * 3600
+    for name, h in SESI.items():
+        sec = local % 86400 - h * 3600
+        if not 3600 <= sec < 4 * 3600 or now - (last["t"] + 300) > 600:
+            continue
+        start = last["t"] - sec
+        box = [x for x in c if start <= x["t"] < start + 3600]
+        if len(box) < 12:
+            return None
+        hi, lo = max(x["h"] for x in box), min(x["l"] for x in box)
+        outside = [x for x in c if x["t"] >= start + 3600 and not lo <= x["c"] <= hi]
+        if not outside or outside[0]["t"] != last["t"]:
+            return None
+        s = 1 if last["c"] > hi else -1
+        entry = last["c"]
+        risk = min(max(hi - lo, 40 * PIP), 150 * PIP)
+        tp = round(entry + s * risk * RR_BO, 2)
+        return {"mode": "Breakout", "type": "BUY" if s == 1 else "SELL", "s": s, "session": name,
+                "key": f"{start}", "entry": round(entry, 2), "sl": round(entry - s * risk, 2),
+                "tp": tp, "tp2": tp, "support": round(lo, 2), "resistance": round(hi, 2),
+                "lot": int(EQUITY * RISK_PCT / 100 / ((risk / PIP + SPREAD) * 10) * 100) / 100,
+                "t": last["t"], "status": "OPEN"}
+    return None
+
+
+def breakout_message(o):
+    edge = "di atas" if o["s"] == 1 else "di bawah"
+    level = o["resistance"] if o["s"] == 1 else o["support"]
+    lot = f"{o['lot']:.2f}" if o["lot"] >= 0.01 else "modal terlalu kecil, LEWATI"
+    return (f"🚀 SINYAL MASUK MODE: BREAKOUT\n📌 SINYAL #{o.get('no', '-')}: {o['type']} XAUUSD (sesi {o['session']})\n"
+            f"🟡 Entry sekarang: ±{o['entry']:.2f}\n🔴 SL: {o['sl']:.2f}\n🟢 TP: {o['tp']:.2f}\n"
+            f"Range: {o['support']:.2f} - {o['resistance']:.2f}\nLot: {lot}\n\n"
+            f"Alasan: candle M5 tutup {edge} range {level:.2f}.\n"
+            "⛔ Jangan entry jika harga sudah jauh dari entry (>10 pips) atau ada news.\n"
+            "Keluar paksa setelah 4 jam.\n⚠️ DEMO: keunggulan hasil uji masih sangat tipis.")
+
+
 def message(o):
     """Ringkas: caption foto Telegram maksimal 1024 karakter."""
     buy = o["s"] == 1
-    return (f"📌 SINYAL #{o.get('no', '-')}: {o['type'].replace('_', ' ')} XAUUSD M5 (skor {o['score']}/5)\n"
+    return (f"⚡ SINYAL MASUK MODE: SCALPING\n📌 SINYAL #{o.get('no', '-')}: {o['type'].replace('_', ' ')} XAUUSD M5 (skor {o['score']}/5)\n"
             f"🟡 Entry: {o['entry']:.2f}\n🔴 SL: {o['sl']:.2f}\n"
             f"🟢 TP1: {o['tp']:.2f}\n🟢 TP2: {o['tp2']:.2f}\n"
             f"Support: {o['support']:.2f} | Resistance: {o['resistance']:.2f}\n"
@@ -378,7 +419,7 @@ def message(o):
             f"Alasan: {o['reason']}\n"
             f"✅ Entry harus: {o['do']}\n⛔ Jangan entry jika: {o['dont']}\n"
             "Di TP1: tutup sebagian, geser SL ke entry.\n"
-            "⚠️ Risiko tinggi: backtest strategi ini masih rugi.")
+            "⚠️ DEMO: mode ini rugi dalam uji.")
 
 
 # ---------------- loop utama ----------------
@@ -453,6 +494,27 @@ def live(once=False):
                             o["warned"] = True
                             telegram(f"⚠️ Sinyal #{o.get('no', '-')}: tren berbalik. "
                                      "Pertimbangkan tutup posisi atau amankan SL.")
+                    b = st.get("bo")
+                    if b:
+                        for bar in [x for x in c if x["t"] > max(st.get("last", 0), b["t"])]:
+                            res = track(b, bar)
+                            late = bar["t"] - b["t"] >= 48 * 300
+                            if res in ("SL", "TP2") or late:
+                                label = {"SL": f"⛔ kena SL {b['sl']:.2f}: harga berbalik ke dalam range",
+                                         "TP2": f"🎯 kena TP {b['tp']:.2f}: breakout berlanjut, tutup posisi"
+                                         }.get(res, f"⏱️ 4 jam habis, tutup di ±{bar['c']:.2f}")
+                                telegram(f"[Breakout] Sinyal #{b.get('no', '-')} {b['type']}: {label}.")
+                                st["bo"] = None
+                                break
+                    nb = None if st.get("bo") or block else breakout_signal(c, now)
+                    if nb and nb["key"] != st.get("bo_done"):
+                        session = (datetime.now(WIB) - timedelta(hours=5)).strftime("%F")
+                        if st.get("session") != session:
+                            st.update(session=session, no=0)
+                        st["no"] += 1
+                        nb["no"] = st["no"]
+                        st["bo"], st["bo_done"] = nb, nb["key"]
+                        telegram(breakout_message(nb), chart(nb, c))
                     st["last"] = c[-1]["t"]
                     wait = st.get("after_sl")
                     if not o and not (wait and now < wait["until"]):
@@ -683,7 +745,7 @@ if __name__ == "__main__":
                 "entry": p - a, "sl": p - a - 3.0, "tp": p - a + 3.6, "tp2": p - a + 6.0,
                 "support": min(x["l"] for x in c[-120:]), "resistance": max(x["h"] for x in c[-120:])}
         telegram(f"✅ Data XAUUSD masuk: {p:.2f}. CONTOH TAMPILAN, BUKAN SINYAL.",
-                 chart(demo, c, "CONTOH"))
+                 chart(demo, c, "CONTOH | "))
         telegram("📅 News USD berikutnya:\n" + next_news(load_news(), time.time()))
     elif "--breakout" in sys.argv:
         breakout()
