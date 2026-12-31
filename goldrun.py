@@ -447,6 +447,35 @@ def backtest():
     telegram("\n".join(out))
 
 
+def backtest_2hari():
+    c = fetch_candles(5000)
+    days = sorted({market_day(x["t"]) for x in c})[-2:]
+    o, done, rows = None, None, []
+    for i in range(1500, len(c)):
+        if o:
+            r = track(o, c[i])
+            if r is not None:
+                o["r"], o = r, None
+        if not o:
+            new = agen_entry(c[i - 1499:i + 1], c[i]["t"] + 300)
+            if new and new["key"] != done:
+                o, done = new, new["key"]
+                if market_day(new["t"]) in days:
+                    rows.append(new)
+    out = ["BACKTEST 2 HARI (tanpa filter news)"]
+    for d in days:
+        out.append(f"\n📅 {d}")
+        day_rows = [x for x in rows if market_day(x["t"]) == d]
+        for x in day_rows:
+            res = f"{x['status']} {x['r']:+.2f}R" if "r" in x else "masih terbuka"
+            out.append(f"{wib(x['t'] + 300)[6:11]} {x['session']} {x['type']} {x['entry']:.2f} → {res}")
+        if not day_rows:
+            out.append("tidak ada sinyal")
+    closed = [x["r"] for x in rows if "r" in x]
+    out.append("\nTotal: " + stats(closed))
+    telegram("\n".join(out))
+
+
 def test():
     c = fetch_candles()
     s = 1
@@ -459,6 +488,8 @@ def test():
 if __name__ == "__main__":
     if "--backtest" in sys.argv:
         backtest()
+    elif "--hari2" in sys.argv:
+        backtest_2hari()
     elif "--test" in sys.argv:
         test()
     else:
