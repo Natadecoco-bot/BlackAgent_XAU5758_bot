@@ -12,7 +12,9 @@ EQUITY = float(os.getenv("ACCOUNT_EQUITY") or "1000")
 RISK_PCT = 0.5
 SPREAD = float(os.getenv("SPREAD_PIPS") or "4.0")
 RR1, RR2 = 1.5, 2.5            # TP1 tutup 50%, sisanya ke TP2 dengan SL di entry
-FILTER_AGEN3 = 0               # 0 = Agen 3 hanya info. 2 = wajib 2 dari 4 (uji dulu!)
+FILTER_AGEN3 = 2               # Agen 4 wajib skor Agen 3 minimal ini (0 = mati)
+NEWS_BLOCK = False             # True = Agen 4 menolak entry saat news
+GATE_TREND = True              # Agen 4 menolak entry yang melawan tren M15/M30
 SESI = {"Asia": 7, "London": 14, "New York": 19}
 WIB = timezone(timedelta(hours=7))
 STATE = Path("state.json")
@@ -193,8 +195,6 @@ def agen_entry(c, now):
         e = last["c"]
         risk = min(max(hi - lo, 40 * PIP), 150 * PIP)
         info = agen_strategi(c, s)
-        if info["score"] < FILTER_AGEN3:
-            return None
         return {"s": s, "type": "BUY" if s == 1 else "SELL", "session": name, "key": str(start),
                 "t": last["t"], "entry": round(e, 2), "risk": risk, "sl": round(e - s * risk, 2),
                 "tp1": round(e + s * risk * RR1, 2), "tp2": round(e + s * risk * RR2, 2),
@@ -225,6 +225,17 @@ def track(o, x):
         r = now_r if o["status"] == "OPEN" else 0.5 * RR1 + 0.5 * now_r
         o["status"] = "TIME"
         return r - cost
+    return None
+
+
+def agen4_tolak(o, c):
+    """Keputusan Agen 4 dari Agen 1 dan 3 (Agen 2/news dicek saat live). None = disetujui."""
+    if GATE_TREND:
+        m, against = agen_market(c), "TURUN" if o["s"] == 1 else "NAIK"
+        if against in (m["M15"], m["M30"]):
+            return f"Agen 1: melawan tren (M15 {m['M15']}, M30 {m['M30']})"
+    if o["score"] < FILTER_AGEN3:
+        return f"Agen 3: skor {o['score']}/4 kurang dari {FILTER_AGEN3}"
     return None
 
 
@@ -292,8 +303,9 @@ def signal_message(o, m):
             f"🟢 TP2: {o['tp2']:.2f}\nLot: {lot} (bagi 2 jika bisa)\n\n"
             f"Agen 1: M15 {m['M15']}, M30 {m['M30']}, ATR M5 {m['atr']:.0f} pips\n"
             f"Agen 3 (skor {o['score']}/4):\n{o['notes']}\n"
-            f"Range sesi: {o['range'][0]:.2f} - {o['range'][1]:.2f}\n\n"
-            "⛔ Jangan entry jika harga sudah jauh >10 pips dari entry, spread >5 pips, atau ada news.\n"
+            f"Range sesi: {o['range'][0]:.2f} - {o['range'][1]:.2f}\n"
+            "Agen 4: ENTRY DISETUJUI\n\n"
+            "⛔ Jangan entry jika harga sudah jauh >10 pips dari entry, atau spread >5 pips.\n"
             "⚠️ DEMO dulu: strategi belum terbukti.")
 
 
@@ -314,7 +326,8 @@ def tp2_odds(c):
         if not o:
             new = agen_entry(c[i - 1499:i + 1], c[i]["t"] + 300)
             if new and new["key"] != done:
-                o, done = new, new["key"]
+                done = new["key"]
+                o = None if agen4_tolak(new, c[i - 1499:i + 1]) else new
     return hit, total
 
 
@@ -374,7 +387,7 @@ def once():
         if 0 < e["t"] - now <= 360 and key not in st["alerted"]:
             st["alerted"].append(key)
             telegram(f"⚠️ Agen 2 | {int((e['t'] - now) // 60)} menit lagi: {e['title']} "
-                     f"(USD, {e['impact']}) {wib(e['t'])}\nJangan entry baru, amankan posisi.")
+                     f"(USD, {e['impact']}) {wib(e['t'])}\nSinyal tidak diblokir. Hati-hati: amankan posisi.")
     save(st)
     slot = int(now // 300) * 300 - 300
     for _ in range(5):
@@ -401,13 +414,16 @@ def once():
         new = agen_entry(c, now)
         if new and new["key"] != st.get("done"):
             st["done"] = new["key"]
-            if block:
-                telegram(f"Mode : Breakout\n⛔ Sinyal {new['type']} dilewati, ada news: {block}")
+            why = f"Agen 2: ada news {block}" if block and NEWS_BLOCK else agen4_tolak(new, c)
+            if why:
+                telegram(f"Mode : Breakout\n⛔ Agen 4 menolak {new['type']} ±{new['entry']:.2f}\n{why}")
             else:
                 st["no"] += 1
                 new["no"] = st["no"]
                 st["trade"] = new
-                telegram(signal_message(new, m))          # kirim dulu, gambar dibuat sesudahnya
+                warn = (f"⚠️ RISIKO NEWS: {block}. Spread bisa melebar dan harga bisa melompati SL.\n\n"
+                        if block else "")
+                telegram(warn + signal_message(new, m))   # kirim dulu, gambar dibuat sesudahnya
                 png = chart(new, c)
                 if png:
                     telegram(f"Grafik sinyal #{new['no']} (Mode : Breakout)", png, silent=True)
@@ -425,12 +441,13 @@ def stats(r):
 
 
 def backtest():
-    global FILTER_AGEN3
+    global FILTER_AGEN3, GATE_TREND
     c = history()
     cut = c[int(len(c) * 0.7)]["t"]
-    out = [f"UJI 5 AGEN {wib(c[0]['t'])} s/d {wib(c[-1]['t'])}"]
-    for need in (0, 2, 3):
-        FILTER_AGEN3, o, done, res = need, None, None, []
+    out = [f"UJI AGEN 4 {wib(c[0]['t'])} s/d {wib(c[-1]['t'])} (tanpa news)"]
+    for name, trend, need in (("Tanpa filter", False, 0), ("Tren Agen 1", True, 0),
+                              ("Tren + Agen 3 min 2 (dipakai live)", True, 2)):
+        GATE_TREND, FILTER_AGEN3, o, done, res = trend, need, None, None, []
         for i in range(1500, len(c)):
             if o:
                 r = track(o, c[i])
@@ -440,9 +457,9 @@ def backtest():
             if not o:
                 new = agen_entry(c[i - 1499:i + 1], c[i]["t"] + 300)
                 if new and new["key"] != done:
-                    o, done = new, new["key"]
-        out += [f"\nFilter Agen 3 minimal {need}/4",
-                "Latih: " + stats([r for t, r in res if t < cut]),
+                    done = new["key"]
+                    o = None if agen4_tolak(new, c[i - 1499:i + 1]) else new
+        out += [f"\n{name}", "Latih: " + stats([r for t, r in res if t < cut]),
                 "UJI: " + stats([r for t, r in res if t >= cut])]
     telegram("\n".join(out))
 
@@ -459,7 +476,10 @@ def backtest_2hari():
         if not o:
             new = agen_entry(c[i - 1499:i + 1], c[i]["t"] + 300)
             if new and new["key"] != done:
-                o, done = new, new["key"]
+                done = new["key"]
+                if agen4_tolak(new, c[i - 1499:i + 1]):
+                    continue
+                o = new
                 if market_day(new["t"]) in days:
                     rows.append(new)
     out = ["BACKTEST 2 HARI (tanpa filter news)"]
