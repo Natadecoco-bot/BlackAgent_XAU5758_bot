@@ -10,11 +10,11 @@ from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
 PIP = 0.10                     # 1 pip = 0.10 USD
-EQUITY = float(os.getenv("ACCOUNT_EQUITY", "1000"))
+EQUITY = float(os.getenv("ACCOUNT_EQUITY") or "1000")
 RISK_PCT = 1.0
 RR = 1.2
 SL_MIN, SL_MAX = 25, 60        # pips
-SPREAD = float(os.getenv("SPREAD_PIPS", "2.5"))
+SPREAD = float(os.getenv("SPREAD_PIPS") or "4.0")
 EXPIRY = 3                     # order hangus setelah 3 candle (15 menit)
 MAX_LOSS_DAY = 3
 MIN_VOTES = 3                  # dari 5 agen teknikal
@@ -95,6 +95,9 @@ def analyze(c, losses=0, news_block=None, now=None):
         return stop("1 Data", "data basi / pasar tutup")
     if news_block:
         return stop("2 News", news_block)
+    hm = datetime.fromtimestamp(now, WIB).strftime("%H:%M")
+    if "03:45" <= hm < "06:15":
+        return stop("3 Sesi", "jam break, spread melebar")
     a, p, last = atr(c), c[-1]["c"], c[-1]
     if not 8 * PIP <= a <= 80 * PIP:
         return stop("3 Volatilitas", f"ATR {a / PIP:.0f} pips di luar batas")
@@ -293,7 +296,8 @@ def message(o):
             f"{'Sell' if buy else 'Buy'} limit: tidak aktif (tren {'naik' if buy else 'turun'})\n\n"
             f"Alasan: {o['reason']}\n"
             f"✅ Entry harus: {o['do']}\n⛔ Jangan entry jika: {o['dont']}\n"
-            "Di TP1: tutup sebagian, geser SL ke entry.")
+            "Di TP1: tutup sebagian, geser SL ke entry.\n"
+            "⚠️ Risiko tinggi: backtest strategi ini masih rugi.")
 
 
 # ---------------- loop utama ----------------
@@ -355,13 +359,26 @@ def live(once=False):
                                 telegram(f"🔄 {o['type']} @ {o['entry']:.2f}: {after}")
                             if after == "SL":
                                 st["losses"] += 1
+                                st["after_sl"] = {"s": o["s"], "until": bar["t"] + 300 + 900}
+                                telegram("⛔ Kena SL. Jangan entry ulang atau balik arah dulu. "
+                                         "Analisis ulang dalam 15 menit.")
                             if after in ("SL", "TP", "EXPIRED"):
                                 st["order"] = o = None
                                 break
                     st["last"] = c[-1]["t"]
-                    if not o:
+                    wait = st.get("after_sl")
+                    if not o and not (wait and now < wait["until"]):
                         new, rep = analyze(c, st["losses"], block, now)
+                        if wait:
+                            st.pop("after_sl")
+                            verdict = ("JANGAN ENTRY dulu. " + rep[-1] if not new else
+                                       "setup searah muncul lagi (re-entry)." if new["s"] == wait["s"] else
+                                       "tren berbalik, muncul setup arah sebaliknya.")
+                            telegram("🔍 Konfirmasi setelah SL: " + verdict)
                         print(wib(now), " | ".join(rep))
+                        if not new and now - st.get("status_at", 0) >= 3600:
+                            st["status_at"] = now    # tanda bot masih hidup, maks 1x per jam
+                            telegram(f"ℹ️ Bot aktif, belum ada sinyal ({wib(now)})\n{rep[-1]}")
                         if new:
                             st["order"] = new
                             telegram(message(new), chart(new, c))
