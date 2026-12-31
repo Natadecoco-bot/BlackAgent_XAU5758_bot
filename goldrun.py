@@ -736,6 +736,51 @@ def breakout():
     telegram("\n".join(out))
 
 
+# ---------------- uji: scalping ikut breakout ----------------
+def breakout_direction(c):
+    """Arah breakout yang berlaku di tiap candle. Kosong lagi saat sesi baru dibuka."""
+    out, box, s = [0] * len(c), [], 0
+    for i, x in enumerate(c):
+        sod = (x["t"] + 7 * 3600) % 86400
+        since = min((sod - h * 3600) % 86400 for h in SESI.values())
+        if since == 0:
+            box, s = [], 0
+        if since < 3600:
+            box.append(x)
+        elif since < 4 * 3600 and not s and len(box) >= 12:
+            if x["c"] > max(b["h"] for b in box):
+                s = 1
+            elif x["c"] < min(b["l"] for b in box):
+                s = -1
+        out[i] = s
+    return out
+
+
+def filter_test():
+    global EQUITY
+    EQUITY = 1e9
+    c = history(15)
+    cut = 1500 + int((len(c) - 1500) * 0.7)
+    sigs = {}
+    for i in range(1500, len(c)):
+        o, _ = analyze(c[i - 1499:i + 1])
+        if o:
+            sigs[i] = (o, atr(c[i - 20:i + 1]))
+    way = breakout_direction(c)
+    follow = {i: v for i, v in sigs.items() if v[0]["s"] == way[i]}
+    out = [f"UJI FILTER {datetime.fromtimestamp(c[0]['t'], WIB):%d/%m/%y} s/d "
+           f"{datetime.fromtimestamp(c[-1]['t'], WIB):%d/%m/%y}"]
+    for name, use in (("Scalping tanpa filter", sigs), ("Scalping ikut Breakout", follow)):
+        train = simulate(c, use, 1500, cut, 4, 1.3, RR, (0, 24), 0)
+        test = simulate(c, use, cut, len(c), 4, 1.3, RR, (0, 24), 0)
+        ok = sum(train) > 0 and sum(test) > 0 and len(test) >= 100
+        out += [f"\n{name}", "Latih: " + stats(train), "UJI: " + stats(test),
+                "Status: layak dicoba di DEMO" if ok else "Status: TIDAK layak"]
+    bo = [r for t, _, r in breakout_trades(c, "ikut", RR_BO) if t >= c[cut]["t"]]
+    out += ["\nPembanding, Breakout saja", "UJI: " + stats(bo)]
+    telegram("\n".join(out))
+
+
 if __name__ == "__main__":
     if "--test" in sys.argv:
         telegram("✅ Tes Gold Run Pro: bot Telegram terhubung.")
@@ -747,6 +792,8 @@ if __name__ == "__main__":
         telegram(f"✅ Data XAUUSD masuk: {p:.2f}. CONTOH TAMPILAN, BUKAN SINYAL.",
                  chart(demo, c, "CONTOH | "))
         telegram("📅 News USD berikutnya:\n" + next_news(load_news(), time.time()))
+    elif "--filter" in sys.argv:
+        filter_test()
     elif "--breakout" in sys.argv:
         breakout()
     elif "--optimize" in sys.argv:
