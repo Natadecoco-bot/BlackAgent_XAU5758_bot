@@ -11,7 +11,7 @@ from pathlib import Path
 
 PIP = 0.10                     # 1 pip = 0.10 USD
 EQUITY = float(os.getenv("ACCOUNT_EQUITY") or "1000")
-RISK_PCT = 1.0
+RISK_PCT = 0.5
 RR = 0.7                        # TP1 mode Scalping
 RR_BO = 1.5                     # TP mode Breakout
 SL_MIN, SL_MAX = 25, 60        # pips
@@ -399,7 +399,7 @@ def breakout_message(o):
     edge = "di atas" if o["s"] == 1 else "di bawah"
     level = o["resistance"] if o["s"] == 1 else o["support"]
     lot = f"{o['lot']:.2f}" if o["lot"] >= 0.01 else "modal terlalu kecil, LEWATI"
-    return (f"🚀 SINYAL MASUK MODE: BREAKOUT\n📌 SINYAL #{o.get('no', '-')}: {o['type']} XAUUSD (sesi {o['session']})\n"
+    return (f"🚀 SINYAL MASUK\nMode : Breakout\n📌 SINYAL #{o.get('no', '-')}: {o['type']} XAUUSD (sesi {o['session']})\n"
             f"🟡 Entry sekarang: ±{o['entry']:.2f}\n🔴 SL: {o['sl']:.2f}\n🟢 TP: {o['tp']:.2f}\n"
             f"Range: {o['support']:.2f} - {o['resistance']:.2f}\nLot: {lot}\n\n"
             f"Alasan: candle M5 tutup {edge} range {level:.2f}.\n"
@@ -410,7 +410,7 @@ def breakout_message(o):
 def message(o):
     """Ringkas: caption foto Telegram maksimal 1024 karakter."""
     buy = o["s"] == 1
-    return (f"⚡ SINYAL MASUK MODE: SCALPING\n📌 SINYAL #{o.get('no', '-')}: {o['type'].replace('_', ' ')} XAUUSD M5 (skor {o['score']}/5)\n"
+    return (f"⚡ SINYAL MASUK\nMode : Scalping\n📌 SINYAL #{o.get('no', '-')}: {o['type'].replace('_', ' ')} XAUUSD M5 (skor {o['score']}/5)\n"
             f"🟡 Entry: {o['entry']:.2f}\n🔴 SL: {o['sl']:.2f}\n"
             f"🟢 TP1: {o['tp']:.2f}\n🟢 TP2: {o['tp2']:.2f}\n"
             f"Support: {o['support']:.2f} | Resistance: {o['resistance']:.2f}\n"
@@ -461,7 +461,7 @@ def live(once=False):
             block = news_block(events, now)
             o = st.get("order")
             if block and o and o["status"] == "PENDING":
-                telegram(f"❌ BATALKAN {o['type']} @ {o['entry']:.2f}: news {block}")
+                telegram(f"Mode : Scalping\n❌ BATALKAN {o['type']} @ {o['entry']:.2f}: news {block}")
                 st["order"] = o = None
                 save(st)
 
@@ -478,7 +478,7 @@ def live(once=False):
                             before = o["status"]
                             after = track(o, bar)
                             if after != before:
-                                telegram(outcome(o, after, c))
+                                telegram("Mode : Scalping\n" + outcome(o, after, c))
                             if after == "SL":
                                 st["losses"] += 1
                                 st["after_sl"] = {"s": o["s"], "until": bar["t"] + 300 + 600}
@@ -487,12 +487,12 @@ def live(once=False):
                                 break
                     if o and trend(c) != o["s"]:         # sinyal berubah
                         if o["status"] == "PENDING":
-                            telegram(f"🔁 BATALKAN sinyal #{o.get('no', '-')}: tren sudah berubah. "
+                            telegram(f"Mode : Scalping\n🔁 BATALKAN sinyal #{o.get('no', '-')}: tren sudah berubah. "
                                      "Hapus pending order.")
                             st["order"] = o = None
                         elif trend(c) == -o["s"] and not o.get("warned"):
                             o["warned"] = True
-                            telegram(f"⚠️ Sinyal #{o.get('no', '-')}: tren berbalik. "
+                            telegram(f"Mode : Scalping\n⚠️ Sinyal #{o.get('no', '-')}: tren berbalik. "
                                      "Pertimbangkan tutup posisi atau amankan SL.")
                     b = st.get("bo")
                     if b:
@@ -503,7 +503,7 @@ def live(once=False):
                                 label = {"SL": f"⛔ kena SL {b['sl']:.2f}: harga berbalik ke dalam range",
                                          "TP2": f"🎯 kena TP {b['tp']:.2f}: breakout berlanjut, tutup posisi"
                                          }.get(res, f"⏱️ 4 jam habis, tutup di ±{bar['c']:.2f}")
-                                telegram(f"[Breakout] Sinyal #{b.get('no', '-')} {b['type']}: {label}.")
+                                telegram(f"Mode : Breakout\nSinyal #{b.get('no', '-')} {b['type']}: {label}.")
                                 st["bo"] = None
                                 break
                     nb = None if st.get("bo") or block else breakout_signal(c, now)
@@ -524,7 +524,7 @@ def live(once=False):
                             verdict = ("JANGAN ENTRY dulu. " + rep[-1] if not new else
                                        "setup searah muncul lagi (re-entry)." if new["s"] == wait["s"] else
                                        "tren berbalik, muncul setup arah sebaliknya.")
-                            telegram("🔍 Konfirmasi setelah SL: " + verdict)
+                            telegram("Mode : Scalping\n🔍 Konfirmasi setelah SL: " + verdict)
                         print(wib(now), " | ".join(rep))
                         if not new and now - st.get("status_at", 0) >= 3600:
                             st["status_at"] = now    # tanda bot masih hidup, maks 1x per jam
