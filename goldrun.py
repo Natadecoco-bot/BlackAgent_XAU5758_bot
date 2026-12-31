@@ -34,9 +34,10 @@ def wib(ts):
 
 
 # ---------------- data & indikator ----------------
-def fetch_candles(size=1500):
+def fetch_candles(size=1500, end=None):
     q = urllib.parse.urlencode({"symbol": "XAU/USD", "interval": "5min", "outputsize": size,
-                                "timezone": "UTC", "apikey": os.environ["TWELVEDATA_API_KEY"]})
+                                "timezone": "UTC", "apikey": os.environ["TWELVEDATA_API_KEY"],
+                                **({"end_date": end} if end else {})})
     d = json.loads(http("https://api.twelvedata.com/time_series?" + q))
     if "values" not in d:
         raise RuntimeError(d.get("message", "data kosong"))
@@ -506,6 +507,96 @@ def backtest():
         print(f"Winrate: {wins / n:.0%} | total: {sum(res):+.1f}R | rata-rata: {sum(res) / n:+.2f}R")
 
 
+# ---------------- optimize ----------------
+def history(pages=4):
+    data, end = {}, None
+    for _ in range(pages):                       # 4 x 5000 candle M5
+        part = fetch_candles(5000, end)
+        if not part or (data and part[0]["t"] >= min(data)):
+            break
+        data.update({x["t"]: x for x in part})
+        end = datetime.fromtimestamp(part[0]["t"], timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        time.sleep(10)                           # batas request per menit
+    return [data[t] for t in sorted(data)]
+
+
+def simulate(c, sigs, lo, hi, score, slm, rr, hours, limit):
+    """Return daftar hasil trade dalam R untuk satu variasi."""
+    o, res, wait, losses, day = None, [], 0, 0, None
+    for i in range(lo, hi):
+        x = c[i]
+        d = (x["t"] + 7 * 3600 - 5 * 3600) // 86400          # hari pasar, mulai 05:00 WIB
+        if d != day:
+            day, losses = d, 0
+        if o:
+            st = track(o, x)
+            if st in ("SL", "TP1", "TP2"):
+                cost = SPREAD / (abs(o["entry"] - o["sl0"]) / PIP)
+                res.append((-1 if st == "SL" else rr) - cost)
+                if st == "SL":
+                    losses, wait = losses + 1, i + 2         # jeda 10 menit
+                o = None
+            elif st == "EXPIRED":
+                o = None
+        sig = sigs.get(i)
+        if o or not sig or i < wait or (limit and losses >= limit):
+            continue
+        base, a = sig
+        h = (x["t"] + 300 + 7 * 3600) // 3600 % 24
+        if base["score"] < score or not hours[0] <= h < hours[1]:
+            continue
+        risk = min(max(slm * a, SL_MIN * PIP), SL_MAX * PIP)
+        sl = base["entry"] - base["s"] * risk
+        o = {**base, "sl": sl, "sl0": sl, "tp": base["entry"] + base["s"] * risk * rr,
+             "tp2": base["entry"] + base["s"] * risk * 99, "status": "PENDING"}
+    return res
+
+
+def stats(r):
+    if not r:
+        return "0 trade"
+    return (f"{len(r)} trade, winrate {sum(x > 0 for x in r) / len(r):.0%}, "
+            f"total {sum(r):+.1f}R, rata-rata {sum(r) / len(r):+.2f}R")
+
+
+def optimize():
+    global MIN_VOTES, EQUITY
+    MIN_VOTES, EQUITY = 2, 1e9                   # kumpulkan semua kandidat sinyal
+    c = history()
+    if len(c) < 6000:
+        print("Data kurang:", len(c), "candle")
+        return
+    sigs = {}
+    for i in range(1500, len(c)):
+        o, _ = analyze(c[i - 1499:i + 1])
+        if o:
+            sigs[i] = (o, atr(c[i - 20:i + 1]))
+    cut = 1500 + int((len(c) - 1500) * 0.7)
+    sessions = {"24 jam": (0, 24), "London+NY 14-23": (14, 23), "NY 19-23": (19, 23)}
+    rows = []
+    for score in (3, 4, 5):
+        for slm in (1.0, 1.3, 2.0):
+            for rr in (0.8, 1.2, 2.0):
+                for name, hours in sessions.items():
+                    for limit in (0, 3):
+                        p = (score, slm, rr, hours, limit)
+                        label = (f"skor>={score}, SL {slm}xATR, TP {rr}R, {name}, "
+                                 f"{'stop 3 SL' if limit else 'tanpa batas'}")
+                        rows.append((simulate(c, sigs, 1500, cut, *p), label, p))
+    rows = [r for r in rows if len(r[0]) >= 60]
+    rows.sort(key=lambda r: sum(r[0]) / len(r[0]), reverse=True)
+    out = [f"OPTIMIZE {wib(c[1500]['t'])} s/d {wib(c[-1]['t'])} ({len(rows)} variasi)",
+           f"Data UJI (belum dipakai memilih) mulai {wib(c[cut]['t'])}"]
+    for k, (train, label, p) in enumerate(rows[:3], 1):
+        test = simulate(c, sigs, cut, len(c), *p)
+        ok = sum(train) > 0 and len(test) >= 50 and sum(test) > 0
+        out += [f"\n{k}. {label}", f"Latih: {stats(train)}", f"UJI: {stats(test)}",
+                "Status: layak dicoba di DEMO" if ok else "Status: TIDAK layak"]
+    cur = (4, 1.3, 1.2, (0, 24), 0)
+    out += ["\nSetelan sekarang (UJI): " + stats(simulate(c, sigs, cut, len(c), *cur))]
+    telegram("\n".join(out))
+
+
 if __name__ == "__main__":
     if "--test" in sys.argv:
         telegram("✅ Tes Gold Run Pro: bot Telegram terhubung.")
@@ -517,5 +608,7 @@ if __name__ == "__main__":
         telegram(f"✅ Data XAUUSD masuk: {p:.2f}. CONTOH TAMPILAN, BUKAN SINYAL.",
                  chart(demo, c, "CONTOH"))
         telegram("📅 News USD berikutnya:\n" + next_news(load_news(), time.time()))
+    elif "--optimize" in sys.argv:
+        optimize()
     else:
         backtest() if "--backtest" in sys.argv else live("--once" in sys.argv)
