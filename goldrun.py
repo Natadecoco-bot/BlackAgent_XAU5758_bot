@@ -597,6 +597,83 @@ def optimize():
     telegram("\n".join(out))
 
 
+# ---------------- uji breakout sesi ----------------
+SESI = {"Asia": 7, "London": 14, "New York": 19}       # jam buka (WIB)
+
+
+def breakout_trades(c, mode, rr):
+    """1 jam pertama sesi = range. Close M5 keluar range (maks 3 jam) -> entry. Maks 1 trade per sesi."""
+    days = {}
+    for i, x in enumerate(c):
+        local = x["t"] + 7 * 3600
+        for name, h in SESI.items():
+            sec = local % 86400 - h * 3600
+            if 0 <= sec < 4 * 3600:
+                days.setdefault((local // 86400, name), []).append((sec, i))
+    out = []
+    for (_, name), bars in sorted(days.items()):
+        box = [c[i] for sec, i in bars if sec < 3600]
+        if len(box) < 12:
+            continue
+        hi, lo = max(x["h"] for x in box), min(x["l"] for x in box)
+        for sec, i in bars:
+            if sec < 3600 or i + 1 >= len(c):
+                continue
+            close = c[i]["c"]
+            s = 1 if close > hi else -1 if close < lo else 0
+            if not s:
+                continue
+            if mode == "lawan":                        # anggap breakout palsu
+                s = -s
+            entry = c[i + 1]["o"]
+            risk = min(max(hi - lo, 40 * PIP), 150 * PIP)
+            sl, tp = entry - s * risk, entry + s * risk * rr
+            r = None
+            for x in c[i + 1:i + 49]:                  # keluar paksa setelah 4 jam
+                if ((x["l"] if s == 1 else x["h"]) - sl) * s <= 0:
+                    r = -1
+                    break
+                if ((x["h"] if s == 1 else x["l"]) - tp) * s >= 0:
+                    r = rr
+                    break
+                last = x["c"]
+            if r is None:
+                if i + 49 > len(c):
+                    break
+                r = (last - entry) * s / risk
+            out.append((c[i]["t"], name, r - SPREAD / (risk / PIP)))
+            break
+    return out
+
+
+def breakout():
+    c = history(15)                                    # kira-kira 1 tahun jika tersedia
+    cut = c[int(len(c) * 0.7)]["t"]
+    rows = []
+    for mode in ("ikut", "lawan"):
+        for rr in (1.0, 1.5, 2.0):
+            t = breakout_trades(c, mode, rr)
+            train = [x for x in t if x[0] < cut]
+            rows.append((sum(x[2] for x in train), mode, rr, train, [x for x in t if x[0] >= cut]))
+    _, mode, rr, train, test = max(rows)               # dipilih HANYA dari data latih
+    months = {}
+    for t, _, r in train + test:
+        key = datetime.fromtimestamp(t, WIB).strftime("%y-%m")
+        months[key] = months.get(key, 0) + r
+    good = sum(v > 0 for v in months.values())
+    ok = (sum(x[2] for x in train) > 0 and sum(x[2] for x in test) > 0
+          and len(test) >= 100 and good >= 0.6 * len(months))
+    out = [f"UJI BREAKOUT {datetime.fromtimestamp(c[0]['t'], WIB):%d/%m/%y} s/d "
+           f"{datetime.fromtimestamp(c[-1]['t'], WIB):%d/%m/%y}",
+           f"Terpilih: {mode} breakout, TP {rr}R",
+           "Latih: " + stats([x[2] for x in train]),
+           "UJI: " + stats([x[2] for x in test])]
+    out += [f"- UJI {n}: " + stats([x[2] for x in test if x[1] == n]) for n in SESI]
+    out += [f"Bulan positif: {good} dari {len(months)}",
+            "Status: layak dicoba di DEMO" if ok else "Status: TIDAK layak"]
+    telegram("\n".join(out))
+
+
 if __name__ == "__main__":
     if "--test" in sys.argv:
         telegram("✅ Tes Gold Run Pro: bot Telegram terhubung.")
@@ -608,6 +685,8 @@ if __name__ == "__main__":
         telegram(f"✅ Data XAUUSD masuk: {p:.2f}. CONTOH TAMPILAN, BUKAN SINYAL.",
                  chart(demo, c, "CONTOH"))
         telegram("📅 News USD berikutnya:\n" + next_news(load_news(), time.time()))
+    elif "--breakout" in sys.argv:
+        breakout()
     elif "--optimize" in sys.argv:
         optimize()
     else:
