@@ -239,7 +239,7 @@ def outcome(o, status, c):
         return f"⌛ {head}: hangus, harga tidak menyentuh entry dalam 15 menit. Hapus pending order."
     if status == "SL":
         return (f"⛔ {head}: kena SL {o['sl']:.2f}.\nAlasan: harga bergerak melawan sinyal; kondisi kini {why}.\n"
-                "Jangan balas dendam. Analisis ulang dalam 10 menit.")
+                "⛔ Jangan Entry, tunggu sinyal masuk lagi (Mode : Scalping atau Breakout).\nAnalisis ulang Scalping dalam 10 menit.")
     if status == "BE":
         return f"➖ {head}: kembali ke entry setelah TP1 (impas). Kondisi: {why}."
     price, goal, extra = (o["tp"], 2.0, "") if status == "TP1" else (o["tp2"], 3.0, "")
@@ -257,10 +257,12 @@ def outcome(o, status, c):
         pct, extra = 0, "Peluang tidak bisa dihitung saat ini."
     good = trend(c) == o["s"] and pct >= 50
     if status == "TP1":
-        advice = ("Boleh tahan sisa posisi ke TP2, SL di entry." if good
-                  else "Saran: amankan profit; kalau ditahan, SL wajib di entry.")
+        advice = ("✅ Saran: LANJUT, jangan tutup dulu. Alasan: tren masih searah dan peluang historis "
+                  "minimal 50%. Geser SL ke entry." if good
+                  else "💰 Saran: TUTUP KEUNTUNGAN. Alasan: tren tidak searah, atau peluang historis "
+                  "di bawah 50% / belum diketahui.")
     else:
-        advice = "Target akhir tercapai. Saran: tutup semua posisi."
+        advice = "💰 Saran: TUTUP KEUNTUNGAN. Alasan: TP2 adalah target akhir rencana ini."
     return f"🎯 {head}: kena {status} {price:.2f}.\nAlasan: {why}.\n{extra}\n{advice}"
 
 
@@ -500,10 +502,14 @@ def live(once=False):
                             res = track(b, bar)
                             late = bar["t"] - b["t"] >= 48 * 300
                             if res in ("SL", "TP2") or late:
-                                label = {"SL": f"⛔ kena SL {b['sl']:.2f}: harga berbalik ke dalam range",
-                                         "TP2": f"🎯 kena TP {b['tp']:.2f}: breakout berlanjut, tutup posisi"
-                                         }.get(res, f"⏱️ 4 jam habis, tutup di ±{bar['c']:.2f}")
-                                telegram(f"Mode : Breakout\nSinyal #{b.get('no', '-')} {b['type']}: {label}.")
+                                label = {
+                                    "SL": f"⛔ kena SL {b['sl']:.2f}.\nAlasan: harga berbalik ke dalam range, "
+                                          "breakout gagal.\n⛔ Jangan Entry, tunggu sinyal masuk lagi (Mode : Scalping atau Breakout).",
+                                    "TP2": f"🎯 kena TP {b['tp']:.2f}.\n💰 Saran: TUTUP KEUNTUNGAN.\nAlasan: target "
+                                           "1,5R tercapai, sesuai aturan yang diuji."
+                                }.get(res, f"⏱️ 4 jam habis.\nSaran: TUTUP posisi di ±{bar['c']:.2f}.\n"
+                                            "Alasan: batas waktu breakout sudah lewat.")
+                                telegram(f"Mode : Breakout\nSinyal #{b.get('no', '-')} {b['type']}: {label}")
                                 st["bo"] = None
                                 break
                     nb = None if st.get("bo") or block else breakout_signal(c, now)
