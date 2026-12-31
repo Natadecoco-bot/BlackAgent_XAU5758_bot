@@ -16,7 +16,7 @@ RR = 1.2
 SL_MIN, SL_MAX = 25, 60        # pips
 SPREAD = float(os.getenv("SPREAD_PIPS") or "4.0")
 EXPIRY = 3                     # order hangus setelah 3 candle (15 menit)
-MAX_LOSS_DAY = 3
+MAX_LOSS_DAY = 0               # 0 = tanpa batas; isi 3 untuk mengaktifkan lagi
 MIN_VOTES = 3                  # dari 5 agen teknikal
 WIB = timezone(timedelta(hours=7))
 STATE = Path("state.json")
@@ -101,7 +101,7 @@ def analyze(c, losses=0, news_block=None, now=None):
     a, p, last = atr(c), c[-1]["c"], c[-1]
     if not 8 * PIP <= a <= 80 * PIP:
         return stop("3 Volatilitas", f"ATR {a / PIP:.0f} pips di luar batas")
-    if losses >= MAX_LOSS_DAY:
+    if MAX_LOSS_DAY and losses >= MAX_LOSS_DAY:
         return stop("8 Risiko", "batas rugi harian tercapai")
 
     closes = [x["c"] for x in c]
@@ -165,7 +165,7 @@ def analyze(c, losses=0, news_block=None, now=None):
 
 
 def track(o, bar):
-    """Update order dengan satu candle. SL dicek dulu (konservatif)."""
+    """PENDING -> OPEN -> TP1 -> TP2/BE, atau SL. Stop dicek dulu (konservatif)."""
     s = o["s"]
     worst, best = (bar["l"], bar["h"]) if s == 1 else (bar["h"], bar["l"])
     filled_now = False
@@ -178,8 +178,88 @@ def track(o, bar):
         if (worst - o["sl"]) * s <= 0:
             o["status"] = "SL"
         elif not filled_now and (best - o["tp"]) * s >= 0:
-            o["status"] = "TP"
+            o["status"] = "TP2" if (best - o["tp2"]) * s >= 0 else "TP1"
+    elif o["status"] == "TP1":            # SL sudah digeser ke entry
+        if (worst - o["entry"]) * s <= 0:
+            o["status"] = "BE"
+        elif (best - o["tp2"]) * s >= 0:
+            o["status"] = "TP2"
     return o["status"]
+
+
+def trend(c):
+    m15, h1 = resample(c, 900), resample(c, 3600)
+    a, b = m15[-1] - ema(m15, 50), h1[-1] - ema(h1, 50)
+    return 1 if a > 0 and b > 0 else -1 if a < 0 and b < 0 else 0
+
+
+def context(c, s):
+    closes = [x["c"] for x in c]
+    mom = (ema(closes[-100:], 9) - ema(closes[-150:], 21)) * s > 0
+    t = trend(c)
+    return (f"tren M15+H1 {'searah' if t == s else 'berlawanan' if t == -s else 'campur'}, "
+            f"momentum EMA9/21 {'searah' if mom else 'melemah'}, RSI {rsi(c):.0f}")
+
+
+def odds(c, from_r, goal_r, floor_r):
+    """Dari data lalu: setelah harga capai from_r, seberapa sering lanjut ke goal_r."""
+    o, hit, total, run = None, 0, 0, None
+    for i in range(1500, len(c)):
+        x = c[i]
+        if run:
+            s, goal, floor = run
+            if ((x["l"] if s == 1 else x["h"]) - floor) * s <= 0:
+                total, run = total + 1, None
+            elif ((x["h"] if s == 1 else x["l"]) - goal) * s >= 0:
+                total, hit, run = total + 1, hit + 1, None
+            continue
+        if o:
+            st = track(o, x)
+            if st in ("TP1", "TP2"):
+                s, e, risk = o["s"], o["entry"], abs(o["entry"] - o["sl"])
+                if from_r <= RR or st == "TP2":
+                    run = (s, e + s * risk * goal_r, e + s * risk * floor_r)
+                    o = None
+            elif st in ("SL", "BE", "EXPIRED"):
+                o = None
+        if not o and not run:
+            o, _ = analyze(c[i - 1499:i + 1])
+    return hit, total
+
+
+def outcome(o, status, c):
+    """Pesan hasil order, alasan berdasarkan indikator saat ini."""
+    head = f"Sinyal #{o.get('no', '-')} {o['type'].replace('_', ' ')} @ {o['entry']:.2f}"
+    why = context(c, o["s"])
+    if status == "OPEN":
+        return f"▶️ {head}: entry tersentuh (posisi terbuka)."
+    if status == "EXPIRED":
+        return f"⌛ {head}: hangus, harga tidak menyentuh entry dalam 15 menit. Hapus pending order."
+    if status == "SL":
+        return (f"⛔ {head}: kena SL {o['sl']:.2f}.\nAlasan: harga bergerak melawan sinyal; kondisi kini {why}.\n"
+                "Jangan balas dendam. Analisis ulang dalam 10 menit.")
+    if status == "BE":
+        return f"➖ {head}: kembali ke entry setelah TP1 (impas). Kondisi: {why}."
+    price, goal, extra = (o["tp"], 2.0, "") if status == "TP1" else (o["tp2"], 3.0, "")
+    try:
+        hit, n = odds(fetch_candles(5000), RR if status == "TP1" else 2.0, goal,
+                      0.0 if status == "TP1" else RR)
+        if n:
+            pct = round(100 * hit / n)
+            extra = (f"Peluang historis lanjut ke {'TP2' if status == 'TP1' else '3R'}: {pct}% "
+                     f"({hit} dari {n} kejadian){', sampel kecil' if n < 30 else ''}.")
+        else:
+            pct, extra = 0, "Belum cukup data untuk menghitung peluang."
+    except Exception as ex:
+        print("[ODDS]", ex)
+        pct, extra = 0, "Peluang tidak bisa dihitung saat ini."
+    good = trend(c) == o["s"] and pct >= 50
+    if status == "TP1":
+        advice = ("Boleh tahan sisa posisi ke TP2, SL di entry." if good
+                  else "Saran: amankan profit; kalau ditahan, SL wajib di entry.")
+    else:
+        advice = "Target akhir tercapai. Saran: tutup semua posisi."
+    return f"🎯 {head}: kena {status} {price:.2f}.\nAlasan: {why}.\n{extra}\n{advice}"
 
 
 # ---------------- news ----------------
@@ -288,7 +368,7 @@ def next_news(events, now):
 def message(o):
     """Ringkas: caption foto Telegram maksimal 1024 karakter."""
     buy = o["s"] == 1
-    return (f"📌 {o['type'].replace('_', ' ')} XAUUSD M5 (skor {o['score']}/5)\n"
+    return (f"📌 SINYAL #{o.get('no', '-')}: {o['type'].replace('_', ' ')} XAUUSD M5 (skor {o['score']}/5)\n"
             f"🟡 Entry: {o['entry']:.2f}\n🔴 SL: {o['sl']:.2f}\n"
             f"🟢 TP1: {o['tp']:.2f}\n🟢 TP2: {o['tp2']:.2f}\n"
             f"Support: {o['support']:.2f} | Resistance: {o['resistance']:.2f}\n"
@@ -356,15 +436,22 @@ def live(once=False):
                             before = o["status"]
                             after = track(o, bar)
                             if after != before:
-                                telegram(f"🔄 {o['type']} @ {o['entry']:.2f}: {after}")
+                                telegram(outcome(o, after, c))
                             if after == "SL":
                                 st["losses"] += 1
-                                st["after_sl"] = {"s": o["s"], "until": bar["t"] + 300 + 900}
-                                telegram("⛔ Kena SL. Jangan entry ulang atau balik arah dulu. "
-                                         "Analisis ulang dalam 15 menit.")
-                            if after in ("SL", "TP", "EXPIRED"):
+                                st["after_sl"] = {"s": o["s"], "until": bar["t"] + 300 + 600}
+                            if after in ("SL", "TP2", "BE", "EXPIRED"):
                                 st["order"] = o = None
                                 break
+                    if o and trend(c) != o["s"]:         # sinyal berubah
+                        if o["status"] == "PENDING":
+                            telegram(f"🔁 BATALKAN sinyal #{o.get('no', '-')}: tren sudah berubah. "
+                                     "Hapus pending order.")
+                            st["order"] = o = None
+                        elif trend(c) == -o["s"] and not o.get("warned"):
+                            o["warned"] = True
+                            telegram(f"⚠️ Sinyal #{o.get('no', '-')}: tren berbalik. "
+                                     "Pertimbangkan tutup posisi atau amankan SL.")
                     st["last"] = c[-1]["t"]
                     wait = st.get("after_sl")
                     if not o and not (wait and now < wait["until"]):
@@ -380,6 +467,11 @@ def live(once=False):
                             st["status_at"] = now    # tanda bot masih hidup, maks 1x per jam
                             telegram(f"ℹ️ Bot aktif, belum ada sinyal ({wib(now)})\n{rep[-1]}")
                         if new:
+                            session = (datetime.now(WIB) - timedelta(hours=5)).strftime("%F")
+                            if st.get("session") != session:    # reset tiap pasar buka
+                                st.update(session=session, no=0)
+                            st["no"] += 1
+                            new["no"] = st["no"]
                             st["order"] = new
                             telegram(message(new), chart(new, c))
                             telegram("📅 News USD berikutnya:\n" + next_news(events, now))
@@ -399,9 +491,9 @@ def backtest():
     for i in range(1500, len(c)):
         if o:
             st = track(o, c[i])
-            if st in ("TP", "SL"):
+            if st in ("TP1", "TP2", "SL"):
                 cost = SPREAD / (abs(o["entry"] - o["sl"]) / PIP)
-                res.append((RR if st == "TP" else -1) - cost)
+                res.append((-1 if st == "SL" else RR) - cost)
                 o = None
             elif st == "EXPIRED":
                 expired, o = expired + 1, None
