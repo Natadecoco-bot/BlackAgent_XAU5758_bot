@@ -10,11 +10,13 @@ from pathlib import Path
 
 PIP = 0.10
 EQUITY = float(os.getenv("ACCOUNT_EQUITY") or "1000")
-RISK_PCT = 0.5
+RISK_PCT = float(os.getenv("RISK_PCT") or "0.5")
 SPREAD = float(os.getenv("SPREAD_PIPS") or "4.0")
 RR1, RR2 = 1.0, 1.8                    # TP1 tutup 50%, SL ke entry; sisanya TP2
 SL_MIN, SL_MAX = 25, 60                # pips
 ATR_MIN, ATR_MAX = 10, 60              # pips
+MAX_TRADES_DAY = int(os.getenv("MAX_TRADES_DAY") or "12")
+COOLDOWN_SEC = int(os.getenv("COOLDOWN_SEC") or "900")
 WIB = timezone(timedelta(hours=7))
 STATE = Path("state.json")
 CAL_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
@@ -68,22 +70,6 @@ def atr(c, n=14):
                for a, b in zip(c[-n - 1:-1], c[-n:])) / n
 
 
-def rsi(c, n=14):
-    d = [b["c"] - a["c"] for a, b in zip(c[-n - 1:-1], c[-n:])]
-    up, dn = sum(x for x in d if x > 0), -sum(x for x in d if x < 0)
-    return 50.0 if up + dn == 0 else 100 * up / (up + dn)
-
-
-def session_mean(c):
-    """Rata-rata harga sejak sesi dibuka (pengganti VWAP; data spot tidak punya volume)."""
-    out = []
-    for x in reversed(c[-150:]):
-        out.append((x["h"] + x["l"] + x["c"]) / 3)
-        if (x["t"] + 7 * 3600) % 86400 in (7 * 3600, 14 * 3600, 19 * 3600):
-            break
-    return sum(out) / len(out)
-
-
 # ---------- news ----------
 def load_news():
     cache = Path("news.json")
@@ -118,13 +104,13 @@ def guard(c, now, events=()):
 
 
 def track(o, x):
-    """Return hasil R jika posisi selesai."""
+    """Return hasil R bersih (sudah memperhitungkan spread sekali)."""
     s, cost = o["s"], SPREAD / (o["risk"] / PIP)
     worst, best = (x["l"], x["h"]) if s == 1 else (x["h"], x["l"])
     if o["status"] == "OPEN":
         if (worst - o["sl"]) * s <= 0:
             o["status"] = "SL"
-            return -1 - cost
+            return -1.0 - cost
         if (best - o["tp1"]) * s >= 0:
             o["status"] = "TP1"
     elif (worst - o["entry"]) * s <= 0:
@@ -133,7 +119,7 @@ def track(o, x):
     if o["status"] == "TP1" and (best - o["tp2"]) * s >= 0:
         o["status"] = "TP2"
         return 0.5 * (RR1 + RR2) - cost
-    if x["t"] - o["t"] >= 12 * 300:                     # scalping: maksimal 1 jam
+    if x["t"] - o["t"] >= 12 * 300:
         now_r = (x["c"] - o["entry"]) * s / o["risk"]
         r = now_r if o["status"] == "OPEN" else 0.5 * (RR1 + now_r)
         o["status"] = "TIME"
@@ -188,7 +174,7 @@ def chart(o, c):
 
 def signal_message(o, now):
     lot = f"{o['lot']:.2f}" if o["lot"] >= 0.01 else "modal terlalu kecil, LEWATI"
-    return (f"⚡ SINYAL MASUK\nMode : Order Flow\n{o['type']} XAUUSD M5\n🟡 Entry: ±{o['entry']:.2f}\n"
+    return (f"⚡ SINYAL MASUK\nMode : Order Flow (Filtered)\n{o['type']} XAUUSD M5\n🟡 Entry: ±{o['entry']:.2f}\n"
             f"🔴 SL: {o['sl']:.2f}\n🟢 TP1: {o['tp1']:.2f} (tutup 50%)\n🟢 TP2: {o['tp2']:.2f}\n"
             f"Lot: {lot}\nAlasan: {o['why']}\n"
             "⛔ Jangan entry jika spread >5 pips atau harga sudah jauh >5 pips.\n"
@@ -214,16 +200,15 @@ def follow_up(o, c):
 
 
 def score(st):
-    return f"📊 {st['day']} | Win (TP1): {st['win']} | Lose (SL): {st['lose']}"
+    return f"📊 {st['day']} | Win (TP1): {st['win']} | Lose (SL): {st['lose']} | Trades: {st.get('trades', 0)}"
 
 
 def new_day(st, now):
-    """Hari baru dimulai 05:00 WIB: kirim rekap kemarin lalu reset."""
     day = datetime.fromtimestamp(now - 5 * 3600, WIB).strftime("%F")
     if st.get("day") != day:
         if st.get("day") and "win" in st:
             telegram("REKAP HARIAN\n" + score(st))
-        st.update(day=day, win=0, lose=0)
+        st.update(day=day, win=0, lose=0, trades=0)
 
 
 def tick(st, c, events, now):
@@ -233,7 +218,7 @@ def tick(st, c, events, now):
             before = o["status"]
             r = track(o, x)
             if o["status"] != before:
-                new_day(st, x["t"] + 300)                    # hasil masuk ke hari kejadiannya
+                new_day(st, x["t"] + 300)
                 if before == "OPEN" and o["status"] in ("TP1", "TP2"):
                     st["win"] += 1
                 elif o["status"] == "SL":
@@ -241,12 +226,14 @@ def tick(st, c, events, now):
                 telegram(follow_up(o, c) + "\n" + score(st))
             if r is not None:
                 if o["status"] == "SL":
-                    st["wait"] = x["t"] + 300 + 600          # jeda 10 menit
+                    st["wait"] = x["t"] + 300 + COOLDOWN_SEC
                 st["pos"] = o = None
                 break
     st["last"] = c[-1]["t"]
     new_day(st, now)
     if o or now - (c[-1]["t"] + 300) > 600 or now < st.get("wait", 0):
+        return
+    if st.get("trades", 0) >= MAX_TRADES_DAY:
         return
     block = guard(c, now, events)
     if block:
@@ -259,7 +246,8 @@ def tick(st, c, events, now):
     print(wib(now), why)
     if new:
         st["pos"] = new
-        telegram(signal_message(new, time.time()))           # teks dulu
+        st["trades"] = st.get("trades", 0) + 1
+        telegram(signal_message(new, time.time()))
         png = chart(new, c)
         if png:
             telegram("Grafik sinyal (Mode : Order Flow)", png, silent=True)
@@ -279,7 +267,7 @@ def run(loop=False):
     while True:
         try:
             now = time.time()
-            slot = int(now // 300) * 300 - 300               # candle terakhir yang sudah tutup
+            slot = int(now // 300) * 300 - 300
             if not loop or (st.get("last", 0) < slot and now % 300 >= 1):
                 try:
                     events = load_news()
@@ -295,7 +283,7 @@ def run(loop=False):
                     tick(st, c, events, time.time())
                     save(st)
                 elif loop:
-                    time.sleep(10)                            # hemat kuota API
+                    time.sleep(10)
         except Exception as ex:
             print("[ERROR]", type(ex).__name__, ex)
             if loop:
@@ -307,37 +295,53 @@ def run(loop=False):
 
 # ---------- order flow: PAXG/USDT Binance (token emas), BUKAN XAUUSD/COMEX ----------
 FLOW_URL = "https://data-api.binance.vision/api/v3/klines"
-FLOW_MIN = 0.30                        # delta minimal 30% dari volume 3 candle terakhir
+FLOW_MIN = float(os.getenv("FLOW_MIN") or "0.45")          # delta minimal 45% dari volume 3 candle
+VOL_MULT = float(os.getenv("VOL_MULT") or "1.35")          # volume 3 candle >= 1.35x rata-rata (hasil grid terbaik)
 
 
 def fetch_flow(limit=10, end=None):
-    """{waktu_buka: (delta, volume)}; delta = volume beli agresif - jual agresif."""
     q = {"symbol": "PAXGUSDT", "interval": "5m", "limit": limit, **({"endTime": end * 1000} if end else {})}
     rows = json.loads(http(FLOW_URL + "?" + urllib.parse.urlencode(q)))
     return {k[0] // 1000: (2 * float(k[9]) - float(k[5]), float(k[5])) for k in rows}
 
 
 def flow_signal(c, flow):
-    """Sinyal HANYA dari order flow. XAUUSD dipakai untuk harga entry, SL, TP."""
+    """Order flow lebih ketat: delta dominan + lonjakan volume + konfirmasi arah candle & EMA."""
     t = c[-1]["t"]
     rows = [flow.get(t - 300 * i) for i in range(23)]
     if None in rows:
         return None, "data order flow belum lengkap"
     d, v = sum(r[0] for r in rows[:3]), sum(r[1] for r in rows[:3])
     usual = 3 * sum(r[1] for r in rows[3:]) / 20
-    if not v or v < usual:
-        return None, f"volume order flow sepi ({v:.2f} PAXG)"
+    if not v or usual <= 0 or v < usual * VOL_MULT:
+        return None, f"volume order flow kurang kuat ({v:.2f} < {usual * VOL_MULT:.2f} PAXG)"
     ratio, s = d / v, 1 if d > 0 else -1
-    if abs(ratio) < FLOW_MIN or rows[0][0] * s <= 0:
-        return None, f"order flow belum dominan (delta {ratio:+.0%})"
-    entry, risk = c[-1]["c"], min(max(1.3 * atr(c), SL_MIN * PIP), SL_MAX * PIP)
+    if abs(ratio) < FLOW_MIN:
+        return None, f"delta belum cukup kuat ({ratio:+.0%})"
+    # 2 dari 3 candle terakhir harus searah delta
+    if sum(1 for r in rows[:3] if r[0] * s > 0) < 2 or rows[0][0] * s <= 0:
+        return None, "delta candle terakhir tidak konsisten"
+    # Konfirmasi struktur harga M5 (EMA 20 & arah body candle terakhir)
+    closes = [x["c"] for x in c[-60:]]
+    ema20 = ema(closes, 20)
+    candle_dir = 1 if c[-1]["c"] > c[-1]["o"] else (-1 if c[-1]["c"] < c[-1]["o"] else 0)
+    if candle_dir != s:
+        return None, "body candle M5 tidak searah order flow"
+    if (s == 1 and c[-1]["c"] < ema20) or (s == -1 and c[-1]["c"] > ema20):
+        return None, "harga melawan EMA20 M5"
+
+    entry, risk = c[-1]["c"], min(max(1.4 * atr(c), SL_MIN * PIP), SL_MAX * PIP)
     lot = int(EQUITY * RISK_PCT / 100 / ((risk / PIP + SPREAD) * 10) * 100) / 100
     side = "pembeli" if s == 1 else "penjual"
-    return {"s": s, "type": "BUY" if s == 1 else "SELL", "t": t, "entry": round(entry, 2), "risk": risk,
-            "sl": round(entry - s * risk, 2), "tp1": round(entry + s * risk * RR1, 2),
-            "tp2": round(entry + s * risk * RR2, 2), "lot": lot, "status": "OPEN",
-            "why": (f"{side} agresif dominan di PAXG Binance: delta 3 candle {ratio:+.0%}, "
-                    f"volume {v:.2f} (biasanya {usual:.2f})")}, "OK"
+    return {
+        "s": s, "type": "BUY" if s == 1 else "SELL", "t": t,
+        "entry": round(entry, 2), "risk": risk,
+        "sl": round(entry - s * risk, 2),
+        "tp1": round(entry + s * risk * RR1, 2),
+        "tp2": round(entry + s * risk * RR2, 2),
+        "lot": lot, "status": "OPEN",
+        "why": (f"{side} agresif PAXG: delta {ratio:+.0%}, vol {v:.2f} ({v/usual:.1f}x avg), EMA20 ok")
+    }, "OK"
 
 
 def flow_history(first, end):
@@ -364,7 +368,7 @@ def orderflow_test():
             if r is not None:
                 res.append((o["t"], r))
                 if o["status"] == "SL":
-                    wait = x["t"] + 900
+                    wait = x["t"] + COOLDOWN_SEC
                 o = None
         w = c[i - 299:i + 1]
         if not o and x["t"] + 300 >= wait and not guard(w, x["t"] + 300):
@@ -384,7 +388,7 @@ if __name__ == "__main__":
     elif "--test" in sys.argv:
         c = fetch_candles()
         telegram(f"✅ Tes: data masuk, XAUUSD {c[-1]['c']:.2f}\nStatus guard: {guard(c, time.time()) or 'lolos'}\n"
-                 f"Sinyal sekarang: hanya dari order flow")
+                 f"Sinyal sekarang: hanya dari order flow (filtered)")
         try:
             f = fetch_flow()
             d, v = f[max(f)]
