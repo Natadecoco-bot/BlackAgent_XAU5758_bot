@@ -126,7 +126,6 @@ def track(o, x):
         return r - cost
     return None
 
-
 def telegram(text, png=None, silent=False):
     token = os.getenv("TELEGRAM_BOT_TOKEN", "")
     for chat in filter(None, os.getenv("TELEGRAM_CHAT_IDS", "").split(",")):
