@@ -117,68 +117,6 @@ def guard(c, now, events=()):
     return None
 
 
-# ---------- 2-4. arah, lokasi, pemicu ----------
-def setup(c):
-    """Return (order | None, alasan)."""
-    x, prev, a, closes = c[-1], c[-2], atr(c), [k["c"] for k in c]
-    e20, e50, mean = ema(closes, 20), ema(closes, 50), session_mean(c)
-    s = 1 if e20 > e50 and x["c"] > mean else -1 if e20 < e50 and x["c"] < mean else 0
-    if not s:
-        return None, "arah mikro belum jelas"
-
-    ext = (lambda k: k["l"]) if s == 1 else (lambda k: k["h"])      # sisi pullback
-    far = (lambda k: k["h"]) if s == 1 else (lambda k: k["l"])
-    touch = min(ext(k) * s for k in c[-3:]) * s                     # titik pullback terdalam
-    zones = []
-    if abs(touch - e20) <= 0.4 * a:
-        zones.append("pullback ke EMA20")
-    w = c[-60:]
-    for i in range(2, len(w) - 4):
-        near = w[i - 2:i + 3]
-        sup = ext(w[i]) * s == min(ext(k) * s for k in near)
-        if sup and abs(touch - ext(w[i])) <= 0.3 * a:
-            zones.append("micro S/R")
-            break
-    for i in range(len(w) - 30, len(w) - 8):
-        near = w[i - 2:i + 3]
-        level = far(w[i])
-        if far(w[i]) * s == max(far(k) * s for k in near) and abs(touch - level) <= 0.3 * a \
-                and any((k["c"] - level) * s > 0 for k in w[i + 3:-3]):
-            zones.append("break and retest")
-            break
-    for y, z in zip(c[-25:-4], c[-24:-3]):
-        if (y["o"] - y["c"]) * s > 0 and (z["c"] - z["o"]) * s > a and y["l"] - 0.2 * a <= touch <= y["h"] + 0.2 * a:
-            zones.append("order block")
-            break
-    if not zones:
-        return None, "harga belum di lokasi eksekusi"
-
-    rng = x["h"] - x["l"]
-    if rng > 1.5 * a:
-        return None, "candle impulsif, tidak dikejar"
-    wick = (min(x["o"], x["c"]) - x["l"]) if s == 1 else (x["h"] - max(x["o"], x["c"]))
-    reject = rng > 0 and wick >= 0.45 * rng and (x["c"] - (x["h"] + x["l"]) / 2) * s > 0
-    r, r_old = rsi(c), rsi(c[:-1])
-    turn = (r_old < 35 <= r) if s == 1 else (r_old > 65 >= r)
-    engulf = (x["c"] - x["o"]) * s > 0 and (x["c"] - prev["o"]) * s > 0 and (prev["c"] - prev["o"]) * s < 0
-    trig = [n for n, ok in (("rejection candle", reject), ("RSI keluar area ekstrem", turn),
-                            ("engulfing searah", engulf)) if ok]
-    if not trig:
-        return None, "belum ada candle konfirmasi"
-
-    entry = x["c"]
-    risk = (entry - (touch - s * 0.2 * a)) * s
-    if risk > SL_MAX * PIP:
-        return None, "SL terlalu jauh"
-    risk = max(risk, SL_MIN * PIP)
-    lot = int(EQUITY * RISK_PCT / 100 / ((risk / PIP + SPREAD) * 10) * 100) / 100
-    return {"s": s, "type": "BUY" if s == 1 else "SELL", "t": x["t"], "entry": round(entry, 2), "risk": risk,
-            "sl": round(entry - s * risk, 2), "tp1": round(entry + s * risk * RR1, 2),
-            "tp2": round(entry + s * risk * RR2, 2), "lot": lot, "status": "OPEN",
-            "why": (f"EMA20/50 dan rata-rata sesi searah; {', '.join(dict.fromkeys(zones))}; "
-                    f"{', '.join(trig)} (RSI {r:.0f})")}, "OK"
-
-
 def track(o, x):
     """Return hasil R jika posisi selesai."""
     s, cost = o["s"], SPREAD / (o["risk"] / PIP)
@@ -238,7 +176,7 @@ def chart(o, c):
         ax.set_xlim(-1, 66)
         ax.set_xticks([])
         ax.yaxis.tick_right()
-        ax.set_title(f"SCALPING | {o['type']} XAUUSD M5")
+        ax.set_title(f"ORDER FLOW | {o['type']} XAUUSD M5")
         buf = io.BytesIO()
         fig.savefig(buf, format="png", dpi=110)
         plt.close(fig)
@@ -250,7 +188,7 @@ def chart(o, c):
 
 def signal_message(o, now):
     lot = f"{o['lot']:.2f}" if o["lot"] >= 0.01 else "modal terlalu kecil, LEWATI"
-    return (f"⚡ SINYAL MASUK\nMode : Scalping\n{o['type']} XAUUSD M5\n🟡 Entry: ±{o['entry']:.2f}\n"
+    return (f"⚡ SINYAL MASUK\nMode : Order Flow\n{o['type']} XAUUSD M5\n🟡 Entry: ±{o['entry']:.2f}\n"
             f"🔴 SL: {o['sl']:.2f}\n🟢 TP1: {o['tp1']:.2f} (tutup 50%)\n🟢 TP2: {o['tp2']:.2f}\n"
             f"Lot: {lot}\nAlasan: {o['why']}\n"
             "⛔ Jangan entry jika spread >5 pips atau harga sudah jauh >5 pips.\n"
@@ -258,14 +196,18 @@ def signal_message(o, now):
 
 
 def follow_up(o, c):
-    head = f"Mode : Scalping\n{o['type']} @ {o['entry']:.2f}: "
+    head = f"Mode : Order Flow\n{o['type']} @ {o['entry']:.2f}: "
     closes = [x["c"] for x in c]
-    same = (ema(closes, 20) - ema(closes, 50)) * o["s"] > 0 and (closes[-1] - ema(closes, 20)) * o["s"] > 0
+    try:
+        f = fetch_flow(4)
+        same = sum(f.get(c[-1]["t"] - 300 * i, (0, 0))[0] for i in range(3)) * o["s"] > 0
+    except Exception:
+        same = False
     return head + {
-        "SL": f"⛔ kena SL {o['sl']:.2f}. Harga menembus titik pullback.\nJangan Entry, tunggu sinyal baru.",
+        "SL": f"⛔ kena SL {o['sl']:.2f}. Harga bergerak melawan order flow.\nJangan Entry, tunggu sinyal baru.",
         "TP1": (f"🎯 kena TP1 {o['tp1']:.2f}. Geser SL ke entry.\n"
-                + ("✅ LANJUT sisa 50%: arah mikro masih searah." if same
-                   else "💰 TUTUP KEUNTUNGAN: dorongan mikro melemah.")),
+                + ("✅ LANJUT sisa 50%: order flow masih searah." if same
+                   else "💰 TUTUP KEUNTUNGAN: order flow tidak lagi searah.")),
         "TP2": f"🎯 kena TP2 {o['tp2']:.2f}.\n💰 TUTUP KEUNTUNGAN: target akhir tercapai.",
         "BE": "➖ sisa posisi kembali ke entry. Tutup.",
         "TIME": f"⏱️ 1 jam habis. Tutup di ±{closes[-1]:.2f}."}[o["status"]]
@@ -307,21 +249,20 @@ def tick(st, c, events, now):
     if o or now - (c[-1]["t"] + 300) > 600 or now < st.get("wait", 0):
         return
     block = guard(c, now, events)
-    new, why = (None, "guard: " + block) if block else setup(c)
-    if new:                                              # order flow menentukan eksekusi
+    if block:
+        new, why = None, "guard: " + block
+    else:
         try:
-            ok, note = flow_ok(fetch_flow(), new)
+            new, why = flow_signal(c, fetch_flow(40))
         except Exception as ex:
-            ok, note = False, f"data order flow gagal ({type(ex).__name__} {getattr(ex, 'code', '')})"
-        why = ("OK, " if ok else "order flow menolak: ") + note
-        new = {**new, "why": new["why"] + f"\nOrder flow (PAXG Binance): {note}"} if ok else None
+            new, why = None, f"data order flow gagal ({type(ex).__name__} {getattr(ex, 'code', '')})"
     print(wib(now), why)
     if new:
         st["pos"] = new
         telegram(signal_message(new, time.time()))           # teks dulu
         png = chart(new, c)
         if png:
-            telegram("Grafik sinyal (Mode : Scalping)", png, silent=True)
+            telegram("Grafik sinyal (Mode : Order Flow)", png, silent=True)
     elif now - st.get("status_at", 0) >= 3600:
         st["status_at"] = now
         telegram(f"ℹ️ Bot aktif | {wib(now)}\n{why}", silent=True)
@@ -364,34 +305,9 @@ def run(loop=False):
         time.sleep(1)
 
 
-def backtest():
-    c = history()
-    cut = c[int(len(c) * 0.7)]["t"]
-    o, wait, res = None, 0, []
-    for i in range(300, len(c)):
-        x = c[i]
-        if o:
-            r = track(o, x)
-            if r is not None:
-                res.append((o["t"], r))
-                if o["status"] == "SL":
-                    wait = x["t"] + 900
-                o = None
-        w = c[i - 299:i + 1]
-        if not o and x["t"] + 300 >= wait and not guard(w, x["t"] + 300):
-            o, _ = setup(w)
-
-    def stats(r):
-        return f"{len(r)} trade, winrate {sum(v > 0 for v in r) / len(r):.0%}, total {sum(r):+.1f}R" if r else "0 trade"
-    days = len({(x["t"] + 2 * 3600) // 86400 for x in c})
-    telegram(f"BACKTEST SCALPING {wib(c[0]['t'])} s/d {wib(c[-1]['t'])} (tanpa news)\n"
-             f"Latih: {stats([r for t, r in res if t < cut])}\nUJI: {stats([r for t, r in res if t >= cut])}\n"
-             f"Rata-rata ±{len(res) / days:.1f} trade per hari")
-
-
 # ---------- order flow: PAXG/USDT Binance (token emas), BUKAN XAUUSD/COMEX ----------
 FLOW_URL = "https://data-api.binance.vision/api/v3/klines"
-FLOW_MIN = 0.10                        # delta minimal 10% dari volume 3 candle terakhir
+FLOW_MIN = 0.30                        # delta minimal 30% dari volume 3 candle terakhir
 
 
 def fetch_flow(limit=10, end=None):
@@ -401,15 +317,27 @@ def fetch_flow(limit=10, end=None):
     return {k[0] // 1000: (2 * float(k[9]) - float(k[5]), float(k[5])) for k in rows}
 
 
-def flow_ok(flow, o):
-    """Candle pemicu dan jumlah 3 candle terakhir harus searah. Return (lolos, keterangan)."""
-    last = [flow.get(o["t"] - 300 * i) for i in range(3)]
-    if None in last:
-        return False, "data order flow belum lengkap"
-    vol = sum(v for _, v in last)
-    ratio = sum(d for d, _ in last) / vol if vol else 0
-    ok = last[0][0] * o["s"] > 0 and ratio * o["s"] >= FLOW_MIN
-    return ok, f"delta candle {last[0][0]:+.2f} PAXG, delta 3 candle {ratio:+.0%} dari volume"
+def flow_signal(c, flow):
+    """Sinyal HANYA dari order flow. XAUUSD dipakai untuk harga entry, SL, TP."""
+    t = c[-1]["t"]
+    rows = [flow.get(t - 300 * i) for i in range(23)]
+    if None in rows:
+        return None, "data order flow belum lengkap"
+    d, v = sum(r[0] for r in rows[:3]), sum(r[1] for r in rows[:3])
+    usual = 3 * sum(r[1] for r in rows[3:]) / 20
+    if not v or v < usual:
+        return None, f"volume order flow sepi ({v:.2f} PAXG)"
+    ratio, s = d / v, 1 if d > 0 else -1
+    if abs(ratio) < FLOW_MIN or rows[0][0] * s <= 0:
+        return None, f"order flow belum dominan (delta {ratio:+.0%})"
+    entry, risk = c[-1]["c"], min(max(1.3 * atr(c), SL_MIN * PIP), SL_MAX * PIP)
+    lot = int(EQUITY * RISK_PCT / 100 / ((risk / PIP + SPREAD) * 10) * 100) / 100
+    side = "pembeli" if s == 1 else "penjual"
+    return {"s": s, "type": "BUY" if s == 1 else "SELL", "t": t, "entry": round(entry, 2), "risk": risk,
+            "sl": round(entry - s * risk, 2), "tp1": round(entry + s * risk * RR1, 2),
+            "tp2": round(entry + s * risk * RR2, 2), "lot": lot, "status": "OPEN",
+            "why": (f"{side} agresif dominan di PAXG Binance: delta 3 candle {ratio:+.0%}, "
+                    f"volume {v:.2f} (biasanya {usual:.2f})")}, "OK"
 
 
 def flow_history(first, end):
@@ -426,41 +354,37 @@ def flow_history(first, end):
 
 def orderflow_test():
     c = history()
-    flow = flow_history(c[0]["t"], c[-1]["t"])
-    cut = c[int(len(c) * 0.7)]["t"]
-    out = [f"UJI ORDER FLOW {wib(c[0]['t'])} s/d {wib(c[-1]['t'])} (tanpa news)"]
-    for name, use in (("Tanpa order flow", False), ("Dengan order flow (dipakai live)", True)):
-        o, wait, res = None, 0, []
-        for i in range(300, len(c)):
-            x = c[i]
-            if o:
-                r = track(o, x)
-                if r is not None:
-                    res.append((o["t"], r))
-                    if o["status"] == "SL":
-                        wait = x["t"] + 900
-                    o = None
-            w = c[i - 299:i + 1]
-            if not o and x["t"] + 300 >= wait and not guard(w, x["t"] + 300):
-                new, _ = setup(w)
-                if new and (not use or flow_ok(flow, new)[0]):
-                    o = new
-        out.append(f"\n{name}")
-        for label, part in (("Latih", [r for t, r in res if t < cut]), ("UJI", [r for t, r in res if t >= cut])):
-            out.append(f"{label}: {len(part)} trade, winrate {sum(r > 0 for r in part) / len(part):.0%}, "
-                       f"total {sum(part):+.1f}R" if part else f"{label}: 0 trade")
+    flow = flow_history(c[0]["t"] - 7200, c[-1]["t"])
+    cut_t = c[int(len(c) * 0.7)]["t"]
+    o, wait, res = None, 0, []
+    for i in range(300, len(c)):
+        x = c[i]
+        if o:
+            r = track(o, x)
+            if r is not None:
+                res.append((o["t"], r))
+                if o["status"] == "SL":
+                    wait = x["t"] + 900
+                o = None
+        w = c[i - 299:i + 1]
+        if not o and x["t"] + 300 >= wait and not guard(w, x["t"] + 300):
+            o, _ = flow_signal(w, flow)
+    out = [f"UJI SINYAL ORDER FLOW {wib(c[0]['t'])} s/d {wib(c[-1]['t'])} (tanpa news)"]
+    for label, part in (("Latih", [r for t, r in res if t < cut_t]), ("UJI", [r for t, r in res if t >= cut_t])):
+        out.append(f"{label}: {len(part)} trade, winrate {sum(r > 0 for r in part) / len(part):.0%}, "
+                   f"total {sum(part):+.1f}R" if part else f"{label}: 0 trade")
     telegram("\n".join(out))
 
 
 if __name__ == "__main__":
     if "--backtest" in sys.argv:
-        backtest()
+        orderflow_test()
     elif "--orderflow" in sys.argv:
         orderflow_test()
     elif "--test" in sys.argv:
         c = fetch_candles()
         telegram(f"✅ Tes: data masuk, XAUUSD {c[-1]['c']:.2f}\nStatus guard: {guard(c, time.time()) or 'lolos'}\n"
-                 f"Status setup: {setup(c)[1]}")
+                 f"Sinyal sekarang: hanya dari order flow")
         try:
             f = fetch_flow()
             d, v = f[max(f)]
