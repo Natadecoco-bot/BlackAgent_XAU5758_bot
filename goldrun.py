@@ -271,6 +271,19 @@ def follow_up(o, c):
         "TIME": f"⏱️ 1 jam habis. Tutup di ±{closes[-1]:.2f}."}[o["status"]]
 
 
+def score(st):
+    return f"📊 {st['day']} | Win (TP1): {st['win']} | Lose (SL): {st['lose']}"
+
+
+def new_day(st, now):
+    """Hari baru dimulai 05:00 WIB: kirim rekap kemarin lalu reset."""
+    day = datetime.fromtimestamp(now - 5 * 3600, WIB).strftime("%F")
+    if st.get("day") != day:
+        if st.get("day") and "win" in st:
+            telegram("REKAP HARIAN\n" + score(st))
+        st.update(day=day, win=0, lose=0)
+
+
 def tick(st, c, events, now):
     o = st.get("pos")
     if o:
@@ -278,13 +291,19 @@ def tick(st, c, events, now):
             before = o["status"]
             r = track(o, x)
             if o["status"] != before:
-                telegram(follow_up(o, c))
+                new_day(st, x["t"] + 300)                    # hasil masuk ke hari kejadiannya
+                if before == "OPEN" and o["status"] in ("TP1", "TP2"):
+                    st["win"] += 1
+                elif o["status"] == "SL":
+                    st["lose"] += 1
+                telegram(follow_up(o, c) + "\n" + score(st))
             if r is not None:
                 if o["status"] == "SL":
                     st["wait"] = x["t"] + 300 + 600          # jeda 10 menit
                 st["pos"] = o = None
                 break
     st["last"] = c[-1]["t"]
+    new_day(st, now)
     if o or now - (c[-1]["t"] + 300) > 600 or now < st.get("wait", 0):
         return
     block = guard(c, now, events)
