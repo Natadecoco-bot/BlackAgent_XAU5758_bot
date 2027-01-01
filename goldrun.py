@@ -308,6 +308,13 @@ def tick(st, c, events, now):
         return
     block = guard(c, now, events)
     new, why = (None, "guard: " + block) if block else setup(c)
+    if new:                                              # order flow menentukan eksekusi
+        try:
+            ok, note = flow_ok(fetch_flow(), new)
+        except Exception as ex:
+            ok, note = False, f"data order flow gagal ({type(ex).__name__} {getattr(ex, 'code', '')})"
+        why = ("OK, " if ok else "order flow menolak: ") + note
+        new = {**new, "why": new["why"] + f"\nOrder flow (PAXG Binance): {note}"} if ok else None
     print(wib(now), why)
     if new:
         st["pos"] = new
@@ -382,12 +389,84 @@ def backtest():
              f"Rata-rata ±{len(res) / days:.1f} trade per hari")
 
 
+# ---------- order flow: PAXG/USDT Binance (token emas), BUKAN XAUUSD/COMEX ----------
+FLOW_URL = "https://data-api.binance.vision/api/v3/klines"
+FLOW_MIN = 0.10                        # delta minimal 10% dari volume 3 candle terakhir
+
+
+def fetch_flow(limit=10, end=None):
+    """{waktu_buka: (delta, volume)}; delta = volume beli agresif - jual agresif."""
+    q = {"symbol": "PAXGUSDT", "interval": "5m", "limit": limit, **({"endTime": end * 1000} if end else {})}
+    rows = json.loads(http(FLOW_URL + "?" + urllib.parse.urlencode(q)))
+    return {k[0] // 1000: (2 * float(k[9]) - float(k[5]), float(k[5])) for k in rows}
+
+
+def flow_ok(flow, o):
+    """Candle pemicu dan jumlah 3 candle terakhir harus searah. Return (lolos, keterangan)."""
+    last = [flow.get(o["t"] - 300 * i) for i in range(3)]
+    if None in last:
+        return False, "data order flow belum lengkap"
+    vol = sum(v for _, v in last)
+    ratio = sum(d for d, _ in last) / vol if vol else 0
+    ok = last[0][0] * o["s"] > 0 and ratio * o["s"] >= FLOW_MIN
+    return ok, f"delta candle {last[0][0]:+.2f} PAXG, delta 3 candle {ratio:+.0%} dari volume"
+
+
+def flow_history(first, end):
+    data = {}
+    while end > first:
+        part = fetch_flow(1000, end)
+        if not part or min(part) >= end:
+            break
+        data.update(part)
+        end = min(part) - 1
+        time.sleep(0.3)
+    return data
+
+
+def orderflow_test():
+    c = history()
+    flow = flow_history(c[0]["t"], c[-1]["t"])
+    cut = c[int(len(c) * 0.7)]["t"]
+    out = [f"UJI ORDER FLOW {wib(c[0]['t'])} s/d {wib(c[-1]['t'])} (tanpa news)"]
+    for name, use in (("Tanpa order flow", False), ("Dengan order flow (dipakai live)", True)):
+        o, wait, res = None, 0, []
+        for i in range(300, len(c)):
+            x = c[i]
+            if o:
+                r = track(o, x)
+                if r is not None:
+                    res.append((o["t"], r))
+                    if o["status"] == "SL":
+                        wait = x["t"] + 900
+                    o = None
+            w = c[i - 299:i + 1]
+            if not o and x["t"] + 300 >= wait and not guard(w, x["t"] + 300):
+                new, _ = setup(w)
+                if new and (not use or flow_ok(flow, new)[0]):
+                    o = new
+        out.append(f"\n{name}")
+        for label, part in (("Latih", [r for t, r in res if t < cut]), ("UJI", [r for t, r in res if t >= cut])):
+            out.append(f"{label}: {len(part)} trade, winrate {sum(r > 0 for r in part) / len(part):.0%}, "
+                       f"total {sum(part):+.1f}R" if part else f"{label}: 0 trade")
+    telegram("\n".join(out))
+
+
 if __name__ == "__main__":
     if "--backtest" in sys.argv:
         backtest()
+    elif "--orderflow" in sys.argv:
+        orderflow_test()
     elif "--test" in sys.argv:
         c = fetch_candles()
         telegram(f"✅ Tes: data masuk, XAUUSD {c[-1]['c']:.2f}\nStatus guard: {guard(c, time.time()) or 'lolos'}\n"
                  f"Status setup: {setup(c)[1]}")
+        try:
+            f = fetch_flow()
+            d, v = f[max(f)]
+            telegram(f"✅ Order flow PAXG masuk: delta {d:+.2f} dari volume {v:.2f} (candle {wib(max(f))})")
+        except Exception as ex:
+            telegram(f"❌ Order flow gagal: {type(ex).__name__} {getattr(ex, 'code', '')}. "
+                     "Selama ini gagal, tidak ada sinyal.")
     else:
         run("--loop" in sys.argv)
