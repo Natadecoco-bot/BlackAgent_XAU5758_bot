@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Gold Run Scalping XAUUSD M5.
 Mode: tanpa argumen / --loop (VPS/PC, menu langsung keluar) | --once (GitHub/cron, menu menunggu jadwal)
-      --test | --backtest | --smc
+      --test | --backtest | --smc | --fibo [btc] [intraday|swing]
 Env : TWELVEDATA_API_KEY, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_IDS, ACCOUNT_EQUITY
 Catatan: data tidak memuat spread broker. "Spread guard" memakai perkiraan (jam, news, lonjakan).
 """
@@ -29,7 +29,10 @@ BN_IV = dict(zip(TFS.values(), ("1m", "5m", "15m", "30m", "1h", "4h")))
 # gaya: RR1, RR2 order flow, pengali SL, batas candle, RR1 & RR2 SMC
 STYLES = {"Scalping": (1.0, 1.8, 1.0, 12, 2.0, 3.0), "Intraday": (1.5, 3.0, 1.5, 32, 2.0, 4.0),
           "Swing": (2.0, 4.0, 2.0, 120, 3.0, 5.0)}
-DEFAULT = {"pair": "XAUUSD", "of": True, "smc": True, "tf": "M5", "style": "Scalping", "running": False}
+DEFAULT = {"pair": "XAUUSD", "of": True, "smc": True, "fibo": False, "tf": "M5", "style": "Scalping", "running": False}
+# khusus Fibo: gaya -> (timeframe tren, timeframe entry). Scalping bisa entry M1 jika tombol M1 dipilih
+FIBO = {"Scalping": ("M15", "M5"), "Intraday": ("H1", "M15"), "Swing": ("H4", "H1")}
+FIBO_TREND = 900
 STATE = Path("state.json")
 STATE_LOCK = threading.Lock()
 CAL_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
@@ -249,7 +252,7 @@ def count(st, mode, before, status):
 
 def score(st):
     by = st.get("by", {})
-    lines = [f"{m}: Win {by.get(m, [0, 0])[0]} | Lose {by.get(m, [0, 0])[1]}" for m in ("Order Flow", "SMC")]
+    lines = [f"{m}: Win {by.get(m, [0, 0])[0]} | Lose {by.get(m, [0, 0])[1]}" for m in ("Order Flow", "SMC", "Fibo")]
     return (f"📊 {st['day']}\n" + "\n".join(lines)
             + f"\nTotal: Win (TP1) {st['win']} | Lose (SL) {st['lose']}")
 
@@ -264,6 +267,7 @@ def new_day(st, now):
 
 def tick(st, c, events, now):
     smc_tick(st, c, events, now)          # mode SMC berjalan terpisah
+    fibo_tick(st, c, events, now)
     o = st.get("pos")
     if o:
         for x in [x for x in c if x["t"] > max(st.get("last", 0), o["t"])]:
@@ -312,10 +316,23 @@ def tf_name():
     return next(k for k, v in TFS.items() if v == TF)
 
 
+def fibo_tfs(cfg):
+    trend, entry = FIBO[cfg["style"]]
+    return trend, ("M1" if cfg["style"] == "Scalping" and cfg["tf"] == "M1" else entry)
+
+
+def fibo_allows(style, tf):
+    return tf in FIBO[style] or (style == "Scalping" and tf == "M1")
+
+
 def apply_cfg(cfg):
     global PAIR, TF, HOLD, SMC_RR, RR1, RR2, SL_MIN, SL_MAX, ATR_MIN, ATR_MAX
     PAIR = cfg["pair"]
     TF = TFS[cfg["tf"]]
+    if cfg.get("fibo"):
+        global FIBO_TREND
+        trend, entry = fibo_tfs(cfg)
+        FIBO_TREND, TF = TFS[trend], TFS[entry]
     rr1, rr2, sl_k, HOLD, srr1, srr2 = STYLES[cfg["style"]]
     k = (TF / 300) ** 0.5                              # SL & ATR membesar sesuai timeframe
     RR1, RR2, SMC_RR = rr1, rr2, (srr1, srr2)
@@ -327,7 +344,7 @@ def keyboard(cfg):
         return {"text": label + (" ✓" if on else ""), "callback_data": data}
     return json.dumps({"inline_keyboard": [
         [btn(n, cfg["pair"] == n, "pair:" + n) for n in PAIRS],
-        [btn("Order Flow", cfg["of"], "of"), btn("SMC", cfg["smc"], "smc")],
+        [btn("Order Flow", cfg["of"], "of"), btn("SMC", cfg["smc"], "smc"), btn("Fibo", cfg["fibo"], "fibo")],
         [btn(n, cfg["tf"] == n, "tf:" + n) for n in ("M1", "M5", "M15")],
         [btn(n, cfg["tf"] == n, "tf:" + n) for n in ("M30", "H1", "H4")],
         [btn(n, cfg["style"] == n, "style:" + n) for n in ("Scalping", "Intraday", "Swing")],
@@ -358,16 +375,16 @@ def _api_bg(method, **data):
 
 
 def pilihan(cfg):
-    strategi = " & ".join(n for on, n in ((cfg["of"], "Order Flow"), (cfg["smc"], "SMC")) if on)
+    strategi = " & ".join(n for on, n in ((cfg["of"], "Order Flow"), (cfg["smc"], "SMC"), (cfg["fibo"], "Fibo")) if on)
     return ", ".join((cfg["pair"], strategi or "tanpa strategi",
                       cfg["tf"], cfg["style"]))
 
 
 def start_error(cfg):
     """Alasan bot tidak bisa dijalankan, atau None jika pilihan dan sumber data siap."""
-    if not (cfg["of"] or cfg["smc"]):
-        return "pilih minimal 1 strategi (Order Flow atau SMC)."
-    tf = TFS[cfg["tf"]]
+    if not (cfg["of"] or cfg["smc"] or cfg["fibo"]):
+        return "pilih minimal 1 strategi (Order Flow, SMC, atau Fibo)."
+    tf = TFS[fibo_tfs(cfg)[1] if cfg["fibo"] else cfg["tf"]]
     try:
         q = {"symbol": PAIRS[cfg["pair"]][0], "interval": TD_IV[tf], "outputsize": 1,
              "apikey": os.environ.get("TWELVEDATA_API_KEY", "")}
@@ -426,33 +443,53 @@ def panel(st, wait=0):
                         st["offset"] = uid
                 continue
             key, _, val = q["data"].partition(":")
+            note = None
             error = start_error(cfg) if key == "run" else None     # cek data sebelum bot dinyalakan
             with STATE_LOCK:
                 if key == "pair" and val in PAIRS:
                     if val != cfg["pair"]:
                         cfg["pair"], cfg["running"] = val, False
                         st.update(last=0, wait=0, smc_wait=0)
-                elif key in ("of", "smc"):
+                elif key in ("of", "smc", "fibo"):
                     cfg[key] = not cfg[key]
                     cfg["running"] = False
-                elif (key == "tf" and val in TFS) or (key == "style" and val in STYLES):
-                    if key == "tf" and val != cfg["tf"]:
-                        st.update(last=0, wait=0, smc_wait=0)
-                    cfg[key] = val
-                    cfg["running"] = False
+                    if cfg[key] and key == "fibo":          # Fibo punya timeframe sendiri, jalan sendirian
+                        cfg["of"] = cfg["smc"] = False
+                        if not fibo_allows(cfg["style"], cfg["tf"]):
+                            cfg["tf"] = FIBO[cfg["style"]][0]
+                    elif cfg[key]:
+                        cfg["fibo"] = False
+                    st.update(last=0, wait=0, smc_wait=0, fibo_wait=0)
+                elif key == "tf" and val in TFS:
+                    if cfg["fibo"]:                  # M15/H1/H4 = tren, M1/M5 = entry Scalping
+                        style = next((g for g in FIBO if FIBO[g][0] == val), None)
+                        if style or val in ("M1", "M5"):
+                            cfg["style"] = style or "Scalping"
+                    if cfg["fibo"] and not fibo_allows(cfg["style"], val):
+                        note = "Fibo hanya untuk M1, M5, M15, H1, H4."
+                    else:
+                        cfg["tf"], cfg["running"] = val, False
+                        st.update(last=0, wait=0, smc_wait=0, fibo_wait=0)
+                elif key == "style" and val in STYLES:
+                    cfg["style"], cfg["running"] = val, False
+                    if cfg["fibo"]:
+                        cfg["tf"] = FIBO[val][0]
+                    st.update(last=0, wait=0, smc_wait=0, fibo_wait=0)
                 elif key == "run":
                     cfg["running"] = not error
                     if error:
                         pesan = f'Bot Gagal ❌ " {pilihan(cfg)} "\nPenyebab: {error}'
                     else:
-                        st.update(last=0, wait=0, smc_wait=0, refresh=True)
+                        st.update(last=0, wait=0, smc_wait=0, fibo_wait=0, refresh=True)
                         pesan = f'Bot Aktif ✅ " {pilihan(cfg)} "'
+                        if cfg["fibo"]:
+                            pesan += "\nTren {}, entry {}".format(*fibo_tfs(cfg))
                         if cfg["pair"] == "XAUUSD" and market_closed(time.time()):
                             pesan += "\nPasar XAUUSD sedang tutup (akhir pekan). Sinyal muncul setelah pasar buka."
                     _api_bg("sendMessage", chat_id=chat, text=pesan)
                 kb = keyboard(cfg)
                 st["offset"] = uid
-            _api_bg("answerCallbackQuery", callback_query_id=q["id"], text="Gagal" if error else "Tersimpan")
+            _api_bg("answerCallbackQuery", callback_query_id=q["id"], text=note or ("Gagal" if error else "Tersimpan"))
             _api_bg("editMessageReplyMarkup", chat_id=chat, message_id=msg["message_id"], reply_markup=kb)
         except Exception as ex:
             print("[PANEL]", type(ex).__name__, getattr(ex, "code", ""))
@@ -480,10 +517,10 @@ def switch_pair(st):
     if old == PAIR:
         return
     park = st.setdefault("park", {})
-    park[old] = {k: st.pop(k) for k in ("pos", "smc", "smc_done") if k in st}
+    park[old] = {k: st.pop(k) for k in ("pos", "smc", "smc_done", "fibo", "fibo_done") if k in st}
     st.update(park.pop(PAIR, {}))
-    st.update(active_pair=PAIR, last=0, wait=0, smc_wait=0, status_at=0)
-    if park[old].get("pos") or park[old].get("smc"):
+    st.update(active_pair=PAIR, last=0, wait=0, smc_wait=0, fibo_wait=0, status_at=0)
+    if any(park[old].get(k) for k in ("pos", "smc", "fibo")):
         telegram(f"⚠️ Posisi {old} yang masih terbuka TIDAK dipantau selama pair {PAIR} aktif. Cek manual di broker.")
 
 
@@ -539,7 +576,7 @@ def run(loop=False):
                     events = []
                 c = []
                 for _ in range(5):
-                    c = fetch_candles()
+                    c = fetch_candles(1500 if TF == 60 else 600)
                     if c and (c[-1]["t"] >= slot or c[-1]["t"] < slot - 2 * TF):
                         break                    # sudah terbaru, atau pasar tutup
                     time.sleep(2)
@@ -857,9 +894,142 @@ def smc_test():
     telegram("\n".join(out))
 
 
+# ---------- Fibonacci: tren di timeframe besar, entry di zona 50-61.8 pada timeframe kecil ----------
+def fibo_setup(c):
+    """Return (setup | None, alasan). Ditulis untuk BUY; SELL memakai harga yang dicerminkan."""
+    s = structure(c, FIBO_TREND)
+    if not s:
+        return None, "tren timeframe besar belum jelas"
+    w = c if s == 1 else [{"t": k["t"], "o": -k["o"], "h": -k["l"], "l": -k["h"], "c": -k["c"]} for k in c]
+    bars = {}
+    for k in w:
+        b = bars.setdefault(k["t"] // FIBO_TREND, dict(k))
+        b["h"], b["l"], b["c"] = max(b["h"], k["h"]), min(b["l"], k["l"]), k["c"]
+    if (c[-1]["t"] + TF) % FIBO_TREND:
+        bars.pop(c[-1]["t"] // FIBO_TREND, None)        # candle tren belum tutup
+    bars = list(bars.values())
+    if len(bars) < 35:
+        return None, "data tren belum cukup"
+    ih = max(range(len(bars) - 30, len(bars)), key=lambda i: bars[i]["h"])
+    il = min(range(max(0, ih - 30), ih + 1), key=lambda i: bars[i]["l"])
+    high, low, a, x, prev = bars[ih]["h"], bars[il]["l"], atr(w), w[-1], w[-2]
+    size = high - low
+    if size < 3 * a:
+        return None, "ayunan terlalu kecil untuk ditarik Fibo"
+    f50, f618, f786 = (high - size * r for r in (0.5, 0.618, 0.786))
+    zone = f"zona 50-61.8: {min(f50 * s, f618 * s):.2f} - {max(f50 * s, f618 * s):.2f}"
+    top = max((i for i, k in enumerate(w) if k["h"] >= high), default=None)
+    if top is None or top >= len(w) - 1:
+        return None, f"menunggu koreksi, {zone}"
+    after = w[top + 1:]
+    if max(k["h"] for k in after) > high or min(k["l"] for k in after) < f786:
+        return None, "ayunan sudah berubah atau koreksi terlalu dalam"
+    if not (min(x["l"], prev["l"]) <= f50 and x["c"] >= f618):
+        return None, f"menunggu harga di {zone}"
+    rng = x["h"] - x["l"]
+    reject = rng > 0 and min(x["o"], x["c"]) - x["l"] >= 0.5 * rng
+    engulf = prev["c"] < prev["o"] and x["c"] > prev["o"]
+    breakout = x["c"] > max(k["h"] for k in w[-4:-1])
+    if not (x["c"] > x["o"] and (reject or engulf or breakout)):
+        return None, f"di {zone}, menunggu candle konfirmasi"
+    entry, sl = x["c"], low - 0.1 * a
+    tp1, tp2 = high, low + 1.272 * size
+    risk = entry - sl
+    if risk < SL_MIN * PIP or (tp1 - entry) / risk < 0.8:
+        return None, "jarak SL/TP tidak layak"
+    kind = "rejection" if reject else "engulfing" if engulf else "break struktur kecil"
+    trend_tf = next(k for k, v in TFS.items() if v == FIBO_TREND)
+    return {"mode": "FIBO", "s": s, "type": "BUY" if s == 1 else "SELL", "t": x["t"],
+            "key": f"{PAIR}-{FIBO_TREND}-{bars[il]['t']}-{bars[ih]['t']}",
+            "entry": round(entry * s, 2), "risk": risk, "sl": round(sl * s, 2),
+            "tp1": round(tp1 * s, 2), "tp2": round(tp2 * s, 2),
+            "rr1": round((tp1 - entry) / risk, 1), "rr2": round((tp2 - entry) / risk, 1),
+            "hold_sec": 4 * HOLD * TF, "status": "OPEN", "lot": lot_size(risk),
+            "why": f"tren {trend_tf}, Fibo {low * s:.2f} ke {high * s:.2f}, {zone}, {kind}"}, "OK"
+
+
+def fibo_message(o, now):
+    lot = f"{o['lot']:.2f}" if o["lot"] >= 0.01 else "modal terlalu kecil, LEWATI"
+    return (f"📐 SINYAL MASUK\nMode : Fibo\n{o['type']} {PAIR} {tf_name()}\n🟡 Entry: ±{o['entry']:.2f}\n🔴 SL: {o['sl']:.2f}\n"
+            f"🟢 TP1: {o['tp1']:.2f} ({o['rr1']}R, tutup 50%)\n🟢 TP2: {o['tp2']:.2f} ({o['rr2']}R)\nLot: {lot}\n"
+            f"Alasan: {o['why']}\n{entry_warning()}Dikirim {wib(now)}\n⚠️ DEMO dulu: belum terbukti.")
+
+
+def fibo_tick(st, c, events, now):
+    o = st.get("fibo")
+    if o:
+        for x in [x for x in c if x["t"] > max(st.get("last", 0), o["t"])]:
+            before = o["status"]
+            r = track(o, x)
+            if o["status"] != before:
+                new_day(st, x["t"] + TF)
+                count(st, "Fibo", before, o["status"])
+                text = {"SL": f"⛔ kena SL {o['sl']:.2f}. Ayunan Fibo batal.",
+                        "TP1": f"🎯 kena TP1 {o['tp1']:.2f}. Tutup 50%, geser SL ke entry.",
+                        "TP2": f"🎯 kena TP2 {o['tp2']:.2f}. Tutup semua.",
+                        "BE": "➖ sisa posisi kembali ke entry. Tutup.",
+                        "TIME": f"⏱️ Batas waktu habis. Tutup di ±{x['c']:.2f}."}[o["status"]]
+                telegram(f"Mode : Fibo\n{o['type']} @ {o['entry']:.2f}: {text}\n" + score(st))
+            if r is not None:
+                if o["status"] == "SL":
+                    st["fibo_wait"] = x["t"] + TF + COOLDOWN_SEC
+                st["fibo"] = o = None
+                break
+    new_day(st, now)
+    cfg = {**DEFAULT, **st.get("cfg", {})}
+    if not (cfg.get("running") and cfg["fibo"]):
+        return
+    if o or now - (c[-1]["t"] + TF) > 600 or now < st.get("fibo_wait", 0):
+        return
+    block = guard(c, now, events)
+    new, why = (None, "guard: " + block) if block else fibo_setup(c)
+    print(wib(now), "[FIBO]", why)
+    if new and new["key"] != st.get("fibo_done"):
+        st["fibo"], st["fibo_done"] = new, new["key"]
+        telegram(fibo_message(new, time.time()))
+        png = chart(new, c)
+        if png:
+            telegram("Grafik sinyal (Mode : Fibo)", png, silent=True)
+    elif not new and now - st.get("status_at", 0) >= 3600:
+        st["status_at"] = now
+        telegram(f"ℹ️ Bot aktif (Fibo {PAIR}, entry {tf_name()}) | {wib(now)}\n{why}", silent=True)
+
+
+def fibo_test():
+    """Uji data historis: python goldrun.py --fibo [btc] [intraday|swing]"""
+    args = [a.lower() for a in sys.argv]
+    style = "Intraday" if "intraday" in args else "Swing" if "swing" in args else "Scalping"
+    apply_cfg({**DEFAULT, "fibo": True, "style": style, "pair": "BTCUSD" if "btc" in args else "XAUUSD",
+               "tf": FIBO[style][0]})
+    c = history(3)
+    cut_t = c[int(len(c) * 0.7)]["t"]
+    o, wait, done, res = None, 0, None, []
+    for i in range(600, len(c)):
+        x, w = c[i], c[i - 599:i + 1]
+        set_pip(w)
+        if o:
+            r = track(o, x)
+            if r is not None:
+                res.append((o["t"], r))
+                if o["status"] == "SL":
+                    wait = x["t"] + TF + COOLDOWN_SEC
+                o = None
+        if not o and x["t"] + TF >= wait and not guard(w, x["t"] + TF):
+            new, _ = fibo_setup(w)
+            if new and new["key"] != done:
+                o, done = new, new["key"]
+    out = [f"UJI FIBO {PAIR} {style} {wib(c[0]['t'])} s/d {wib(c[-1]['t'])} (tanpa news)"]
+    for label, part in (("Latih", [r for t, r in res if t < cut_t]), ("UJI", [r for t, r in res if t >= cut_t])):
+        out.append(f"{label}: {len(part)} trade, winrate {sum(r > 0 for r in part) / len(part):.0%}, "
+                   f"total {sum(part):+.1f}R" if part else f"{label}: 0 trade")
+    telegram("\n".join(out))
+
+
 if __name__ == "__main__":
     if "--backtest" in sys.argv:
         orderflow_test()
+    elif "--fibo" in sys.argv:
+        fibo_test()
     elif "--smc" in sys.argv:
         smc_test()
     elif "--orderflow" in sys.argv:
