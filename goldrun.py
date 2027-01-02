@@ -476,6 +476,24 @@ def pilihan(cfg):
                       cfg["tf"], cfg["style"]))
 
 
+def aktif_message(cfg):
+    """Pesan konfirmasi (HTML) setelah tombol Jalankan Bot berhasil."""
+    strategi = " & ".join(n for on, n in ((cfg["of"], "Order Flow"), (cfg["smc"], "SMC"), (cfg["fibo"], "Fibonacci")) if on)
+    lines = ["🤖 <b>BLACK AGENT</b>", "✅ Bot Active • Real-time Monitoring", "",
+             f"📊 <b>Market:</b> {cfg['pair']}", f"📐 <b>Strategi:</b> {strategi}",
+             f"⏱ <b>Timeframe:</b> {cfg['tf']}", f"🎯 <b>Mode:</b> {cfg['style']}"]
+    entry = cfg["tf"]
+    if cfg["fibo"]:                       # hanya Fibo yang memakai pasangan timeframe tren + entry
+        trend, entry = fibo_tfs(cfg)
+        lines.append(f"📈 <b>Tren:</b> {trend} (Multi-timeframe Analysis)")
+    lines += [f"⚡ <b>Entry:</b> {entry} (Precision Execution)",
+              "💰 <b>Risk Management:</b> Atur Keuangan &amp; Lot Bijak",
+              "⏳ <i>Status: Standby — Menunggu Setup Valid</i>"]
+    if cfg["pair"] != "BTCUSD" and market_closed(time.time()):
+        lines += ["", "Pasar forex/emas sedang tutup (akhir pekan). Sinyal muncul setelah pasar buka."]
+    return "\n".join(lines)
+
+
 def start_error(cfg):
     """Alasan bot tidak bisa dijalankan, atau None jika pilihan dan sumber data siap."""
     if not (cfg["of"] or cfg["smc"] or cfg["fibo"]):
@@ -597,12 +615,8 @@ def panel(st, wait=0):
                         pesan = f'Bot Gagal ❌ " {pilihan(cfg)} "\nPenyebab: {error}'
                     else:
                         st.update(last=0, wait=0, smc_wait=0, fibo_wait=0, refresh=True)
-                        pesan = f'Bot Aktif ✅ " {pilihan(cfg)} "'
-                        if cfg["fibo"]:
-                            pesan += "\nTren {}, entry {}".format(*fibo_tfs(cfg))
-                        if cfg["pair"] != "BTCUSD" and market_closed(time.time()):
-                            pesan += "\nPasar forex/emas sedang tutup (akhir pekan). Sinyal muncul setelah pasar buka."
-                    _api_bg("sendMessage", chat_id=chat, text=pesan)
+                        pesan = aktif_message(cfg)
+                    _api_bg("sendMessage", chat_id=chat, text=pesan, **({} if error else {"parse_mode": "HTML"}))
                 kb = keyboard(cfg)
                 st["offset"] = uid
             _api_bg("answerCallbackQuery", callback_query_id=q["id"], text=note or ("Gagal" if error else "Tersimpan"))
