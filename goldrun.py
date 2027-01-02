@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Gold Run Scalping XAUUSD M5.
-Mode: --once (GitHub/cron) | --loop (VPS, paling cepat) | --test | --backtest
+Mode: tanpa argumen / --loop (VPS/PC, menu langsung keluar) | --once (GitHub/cron, menu menunggu jadwal)
+      --test | --backtest | --smc
 Env : TWELVEDATA_API_KEY, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_IDS, ACCOUNT_EQUITY
 Catatan: data tidak memuat spread broker. "Spread guard" memakai perkiraan (jam, news, lonjakan).
 """
@@ -312,7 +313,8 @@ def keyboard(cfg):
 
 def api(method, **data):
     url = f"https://api.telegram.org/bot{os.getenv('TELEGRAM_BOT_TOKEN', '')}/{method}"
-    return json.loads(http(url, urllib.parse.urlencode(data).encode(), timeout=8) or b"{}")
+    wait = int(data.get("timeout", 0))                 # long polling butuh batas waktu lebih panjang
+    return json.loads(http(url, urllib.parse.urlencode(data).encode(), timeout=wait + 10) or b"{}")
 
 
 def ensure_polling():
@@ -333,14 +335,17 @@ def _api_bg(method, **data):
 
 
 def panel(st, wait=0):
-    """Baca /start dan klik tombol secepat mungkin. Hanya chat di TELEGRAM_CHAT_IDS. Return True jika ada aktivitas."""
+    """Baca /start dan klik tombol secepat mungkin. Hanya chat di TELEGRAM_CHAT_IDS. Return True jika ada aktivitas, None jika gagal."""
     allowed = {x.strip() for x in os.getenv("TELEGRAM_CHAT_IDS", "").split(",") if x.strip()}
     try:
         res = api("getUpdates", offset=st.get("offset", 0), timeout=wait, allowed_updates='["message","callback_query"]')
         updates = res.get("result", [])
     except Exception as ex:
-        print("[PANEL]", type(ex).__name__, getattr(ex, "code", ""))
-        return False
+        code = getattr(ex, "code", "")
+        print("[PANEL]", type(ex).__name__, code)
+        if code == 409:
+            print("[PANEL] Ada bot lain yang memakai token ini (cron/GitHub/VPS lain). Matikan salah satu.")
+        return None
     with STATE_LOCK:
         cfg = st["cfg"] = {**DEFAULT, **st.get("cfg", {})}
     used = False
@@ -389,11 +394,13 @@ def panel(st, wait=0):
                                 text="Pilih XAUUSD dan minimal 1 strategi!", show_alert="true")
                         continue
                     cfg["running"] = True
-                    st.update(last=0, wait=0, smc_wait=0)
+                    st.update(last=0, wait=0, smc_wait=0, refresh=True)
                     strategi = " & ".join(
                         name for on, name in ((cfg["of"], "Order Flow"), (cfg["smc"], "SMC")) if on
                     )
                     pesan = f'Bot aktif ✅ " {strategi}, {cfg["tf"]}, {cfg["style"]} "'
+                    if market_closed(time.time()):
+                        pesan += "\nPasar XAUUSD sedang tutup (akhir pekan). Sinyal muncul setelah pasar buka."
                     _api_bg("sendMessage", chat_id=chat, text=pesan)
                 kb = keyboard(cfg)
                 st["offset"] = uid
@@ -403,9 +410,7 @@ def panel(st, wait=0):
             print("[PANEL]", type(ex).__name__, getattr(ex, "code", ""))
             with STATE_LOCK:
                 st["offset"] = uid
-    with STATE_LOCK:
-        apply_cfg(cfg)
-    return used
+    return used                      # cfg diterapkan oleh loop utama, bukan di tengah analisa
 
 
 def save(st):
@@ -415,17 +420,24 @@ def save(st):
         tmp.replace(STATE)
 
 
+def market_closed(now):
+    """Perkiraan libur akhir pekan XAUUSD: Jumat 22:00 UTC s/d Minggu 22:00 UTC."""
+    d = datetime.fromtimestamp(now, timezone.utc)
+    return d.weekday() == 5 or (d.weekday() == 4 and d.hour >= 22) or (d.weekday() == 6 and d.hour < 22)
+
+
 def panel_loop(st):
-    """Thread khusus polling Telegram agar /start dan klik tombol fast-response."""
+    """Thread khusus Telegram. Long polling: /start dan klik tombol diterima seketika."""
     while True:
         try:
-            if panel(st, 0):
+            used = panel(st, 25)
+            if used is None:
+                time.sleep(3)
+            elif used:
                 save(st)
-            else:
-                time.sleep(0.25)
         except Exception as ex:
             print("[PANEL_LOOP]", type(ex).__name__, ex)
-            time.sleep(0.5)
+            time.sleep(3)
 
 
 def run(loop=False):
@@ -449,11 +461,15 @@ def run(loop=False):
                 else:
                     time.sleep(0.25)
         save(st)
+    next_try = 0
     while True:
         try:
+            with STATE_LOCK:
+                apply_cfg({**DEFAULT, **st.get("cfg", {})})
+                refresh = st.pop("refresh", False)
             now = time.time()
             slot = int(now // TF) * TF - TF
-            if not loop or (st.get("last", 0) < slot and now % TF >= 1):
+            if not loop or refresh or (now >= next_try and st.get("last", 0) < slot and now % TF >= 1):
                 try:
                     events = load_news()
                 except Exception as ex:
@@ -462,18 +478,17 @@ def run(loop=False):
                 c = []
                 for _ in range(5):
                     c = fetch_candles()
-                    if c and c[-1]["t"] >= slot:
-                        break
+                    if c and (c[-1]["t"] >= slot or c[-1]["t"] < slot - 2 * TF):
+                        break                    # sudah terbaru, atau pasar tutup
                     time.sleep(2)
+                # data belum terbaru: beri jeda agar kuota Twelve Data tidak habis
+                next_try = 0 if c and c[-1]["t"] >= slot else time.time() + (300 if market_closed(now) else 30)
                 if c and len(c) >= 200 and c[-1]["t"] > st.get("last", 0):
                     tick(st, c, events, time.time())
                     save(st)
-                elif loop:
-                    time.sleep(10)
         except Exception as ex:
             print("[ERROR]", type(ex).__name__, ex)
-            if loop:
-                time.sleep(10)
+            next_try = time.time() + 30
         if not loop:
             return
         time.sleep(1)
@@ -803,4 +818,5 @@ if __name__ == "__main__":
             telegram(f"❌ Order flow gagal: {type(ex).__name__} {getattr(ex, 'code', '')}. "
                      "Selama ini gagal, tidak ada sinyal.")
     else:
-        run("--loop" in sys.argv)
+        # default menyala terus; sekali jalan hanya untuk --once atau GitHub Actions
+        run("--loop" in sys.argv or ("--once" not in sys.argv and not os.getenv("GITHUB_ACTIONS")))
