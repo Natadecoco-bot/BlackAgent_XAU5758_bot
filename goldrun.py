@@ -1062,7 +1062,7 @@ def fibo_setup(c):
     breakout = x["c"] > max(k["h"] for k in w[-4:-1])
     if not (x["c"] > x["o"] and (reject or engulf or breakout)):
         return None, f"di {zone}, menunggu candle konfirmasi"
-    entry, sl = x["c"], low - 0.1 * a
+    entry, sl = x["c"], f786 - 0.1 * a
     tp1, tp2 = high, low + 1.272 * size
     risk = entry - sl
     if risk < SL_MIN * PIP or (tp1 - entry) / risk < 0.8:
