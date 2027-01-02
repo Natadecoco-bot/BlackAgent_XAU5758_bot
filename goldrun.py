@@ -4,7 +4,7 @@ Mode: --once (GitHub/cron) | --loop (VPS, paling cepat) | --test | --backtest
 Env : TWELVEDATA_API_KEY, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_IDS, ACCOUNT_EQUITY
 Catatan: data tidak memuat spread broker. "Spread guard" memakai perkiraan (jam, news, lonjakan).
 """
-import bisect, io, json, os, sys, time, uuid, urllib.parse, urllib.request
+import bisect, io, json, os, sys, threading, time, uuid, urllib.parse, urllib.request
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
@@ -27,6 +27,7 @@ STYLES = {"Scalping": (1.0, 1.8, 1.0, 12, 2.0, 3.0), "Intraday": (1.5, 3.0, 1.5,
           "Swing": (2.0, 4.0, 2.0, 120, 3.0, 5.0)}
 DEFAULT = {"xau": True, "of": True, "smc": True, "tf": "M5", "style": "Scalping", "running": False}
 STATE = Path("state.json")
+STATE_LOCK = threading.Lock()
 CAL_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
 
 
@@ -322,7 +323,7 @@ def ensure_polling():
         print("[WEBHOOK]", type(ex).__name__, getattr(ex, "code", ""))
 
 
-def panel(st, wait=0):
+def panel(st, wait=2):
     """Baca /start dan klik tombol. Hanya chat di TELEGRAM_CHAT_IDS. Return True jika ada aktivitas."""
     allowed = {x.strip() for x in os.getenv("TELEGRAM_CHAT_IDS", "").split(",") if x.strip()}
     try:
@@ -348,7 +349,8 @@ def panel(st, wait=0):
             if not q:
                 cmd = msg.get("text", "").strip().split()[0].split("@")[0].lower() if msg.get("text") else ""
                 if cmd in ("/start", "/panel"):
-                    print(f"[PANEL] Membalas {cmd} ke chat_id={chat}")
+                    print(f"[PANEL] Menerima {cmd} dari chat_id={chat}, jeda 2 detik...")
+                    time.sleep(2)
                     api("sendMessage", chat_id=chat, text="⚙️ Panel Gold Run", reply_markup=keyboard(cfg))
                 continue
             key, _, val = q["data"].partition(":")
@@ -387,9 +389,21 @@ def panel(st, wait=0):
 
 
 def save(st):
-    tmp = STATE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(st))
-    tmp.replace(STATE)
+    with STATE_LOCK:
+        tmp = STATE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(st))
+        tmp.replace(STATE)
+
+
+def panel_loop(st):
+    """Thread khusus polling Telegram agar /start selalu dibalas tepat ~2 detik tanpa terhalang fetch candle."""
+    while True:
+        try:
+            if panel(st, 2):
+                save(st)
+        except Exception as ex:
+            print("[PANEL_LOOP]", type(ex).__name__, ex)
+            time.sleep(2)
 
 
 def run(loop=False):
@@ -401,18 +415,18 @@ def run(loop=False):
     st = json.loads(STATE.read_text()) if STATE.exists() else {}
     apply_cfg({**DEFAULT, **st.get("cfg", {})})
     if loop:
-        print("[BOT] Mode --loop aktif. Menunggu /start dan klik tombol di Telegram...")
+        print("[BOT] Mode --loop aktif (thread panel terpisah). Menunggu /start (jeda 2 detik)...")
+        t = threading.Thread(target=panel_loop, args=(st,), daemon=True)
+        t.start()
     if not loop:
-        if panel(st):                                    # tetap dengar sebentar agar klik berikutnya cepat
+        if panel(st, 2):                                 # tetap dengar sebentar agar klik berikutnya cepat
             until = time.time() + 45
             while time.time() < until:
-                if panel(st, 10):
+                if panel(st, 2):
                     until = time.time() + 45
         save(st)
     while True:
         try:
-            if loop and panel(st, 10):
-                save(st)
             now = time.time()
             slot = int(now // TF) * TF - TF
             if not loop or (st.get("last", 0) < slot and now % TF >= 1):
