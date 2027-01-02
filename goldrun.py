@@ -334,6 +334,33 @@ def _api_bg(method, **data):
     threading.Thread(target=_worker, daemon=True).start()
 
 
+def pilihan(cfg):
+    strategi = " & ".join(n for on, n in ((cfg["of"], "Order Flow"), (cfg["smc"], "SMC")) if on)
+    return ", ".join((("XAUUSD" if cfg["xau"] else "tanpa XAUUSD"), strategi or "tanpa strategi",
+                      cfg["tf"], cfg["style"]))
+
+
+def start_error(cfg):
+    """Alasan bot tidak bisa dijalankan, atau None jika pilihan dan sumber data siap."""
+    if not cfg["xau"]:
+        return "XAUUSD belum dipilih."
+    if not (cfg["of"] or cfg["smc"]):
+        return "pilih minimal 1 strategi (Order Flow atau SMC)."
+    tf = TFS[cfg["tf"]]
+    try:
+        q = {"symbol": "XAU/USD", "interval": TD_IV[tf], "outputsize": 1,
+             "apikey": os.environ.get("TWELVEDATA_API_KEY", "")}
+        d = json.loads(http("https://api.twelvedata.com/time_series?" + urllib.parse.urlencode(q), timeout=8))
+        if "values" not in d:
+            return f"Twelve Data: {d.get('message', 'data kosong')}"
+        if cfg["of"]:
+            q = {"symbol": "PAXGUSDT", "interval": BN_IV[tf], "limit": 1}
+            http(FLOW_URL + "?" + urllib.parse.urlencode(q), timeout=8)
+    except Exception as ex:
+        return f"data tidak bisa diambil ({type(ex).__name__} {getattr(ex, 'code', '')}). Cek internet."
+    return None
+
+
 def panel(st, wait=0):
     """Baca /start dan klik tombol secepat mungkin. Hanya chat di TELEGRAM_CHAT_IDS. Return True jika ada aktivitas, None jika gagal."""
     allowed = {x.strip() for x in os.getenv("TELEGRAM_CHAT_IDS", "").split(",") if x.strip()}
@@ -378,6 +405,7 @@ def panel(st, wait=0):
                         st["offset"] = uid
                 continue
             key, _, val = q["data"].partition(":")
+            error = start_error(cfg) if key == "run" else None     # cek data sebelum bot dinyalakan
             with STATE_LOCK:
                 if key in ("xau", "of", "smc"):
                     cfg[key] = not cfg[key]
@@ -388,23 +416,18 @@ def panel(st, wait=0):
                     cfg[key] = val
                     cfg["running"] = False
                 elif key == "run":
-                    if not cfg["xau"] or not (cfg["of"] or cfg["smc"]):
-                        st["offset"] = uid
-                        _api_bg("answerCallbackQuery", callback_query_id=q["id"],
-                                text="Pilih XAUUSD dan minimal 1 strategi!", show_alert="true")
-                        continue
-                    cfg["running"] = True
-                    st.update(last=0, wait=0, smc_wait=0, refresh=True)
-                    strategi = " & ".join(
-                        name for on, name in ((cfg["of"], "Order Flow"), (cfg["smc"], "SMC")) if on
-                    )
-                    pesan = f'Bot aktif ✅ " {strategi}, {cfg["tf"]}, {cfg["style"]} "'
-                    if market_closed(time.time()):
-                        pesan += "\nPasar XAUUSD sedang tutup (akhir pekan). Sinyal muncul setelah pasar buka."
+                    cfg["running"] = not error
+                    if error:
+                        pesan = f'Bot Gagal ❌ " {pilihan(cfg)} "\nPenyebab: {error}'
+                    else:
+                        st.update(last=0, wait=0, smc_wait=0, refresh=True)
+                        pesan = f'Bot Aktif ✅ " {pilihan(cfg)} "'
+                        if market_closed(time.time()):
+                            pesan += "\nPasar XAUUSD sedang tutup (akhir pekan). Sinyal muncul setelah pasar buka."
                     _api_bg("sendMessage", chat_id=chat, text=pesan)
                 kb = keyboard(cfg)
                 st["offset"] = uid
-            _api_bg("answerCallbackQuery", callback_query_id=q["id"], text="Tersimpan")
+            _api_bg("answerCallbackQuery", callback_query_id=q["id"], text="Gagal" if error else "Tersimpan")
             _api_bg("editMessageReplyMarkup", chat_id=chat, message_id=msg["message_id"], reply_markup=kb)
         except Exception as ex:
             print("[PANEL]", type(ex).__name__, getattr(ex, "code", ""))
