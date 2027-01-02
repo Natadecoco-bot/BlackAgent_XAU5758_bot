@@ -391,22 +391,55 @@ def keyboard(cfg):
         rows = grid([btn(n, cfg["tf"] == n, "tf:" + n) for n in TFS]) + [back]
     else:
         forex = cfg["pair"] != "BTCUSD"
-        rows = [[btn("💱 Forex" + (f": {cfg['pair']}" if forex else ""), forex, "menu:forex"),
+        rows = [[btn("🌐 Market" + (f": {cfg['pair']}" if forex else ""), forex, "menu:forex"),
                  btn("₿ BTC", not forex, "pair:BTCUSD")],
-                [btn("📊 Strategi", False, "menu:strategy")],
+                [btn("🧠 Strategi", False, "menu:strategy")],
                 [btn(f"⏱ Timeframe: {cfg['tf']}", False, "menu:tf")],
                 [btn("🚀 Jalankan Bot", cfg.get("running", False), "run")],
-                [btn("📐 Map Timeframe Fibo", False, "map")]]
+                [btn("🗺️ Map Timeframe Fibo", False, "map")]]
     return json.dumps({"inline_keyboard": rows})
 
 
+BANNER = Path(__file__).with_name("banner.jpg")        # taruh di folder yang sama dengan goldrun.py
+_BANNER_ID = {}                                        # file_id Telegram, agar tidak unggah berulang
+
+
 def panel_text(show_map=False):
-    """Teks panel. Tiap baris peta memakai <code> agar rata, tanpa tombol salin kode."""
-    if not show_map:
-        return "⚙️ Panel Gold Run"
-    rows = [f"  {g:<11}{t:<3} ⇒ {e}" + ("/M1" if g == "Scalping" else "") for g, (t, e) in FIBO.items()]
-    box = ["┌── PETA TIMEFRAME FIBO ──┐", *rows, "└" + "─" * 25 + "┘"]
-    return "\n".join(["⚙️ Panel Gold Run", *(f"<code>{line}</code>" for line in box)])
+    """Teks sambutan panel (caption banner). Baris peta memakai <code> agar rata."""
+    text = ["<b>Welcome di Black Agent XAU Bot</b>",
+            f"{len(PAIRS)} pasar · {len(TFS)} timeframe · 3 strategi", "──────────────",
+            "• Market: Forex / BTC (Select Pair)", "• Strategy: Order Flow, SMC, Fibonacci",
+            "• Timeframe: M1 – H4", "• Execution: Real-time alerts dispatch on confirmed setup"]
+    if show_map:
+        rows = [f"  {g:<11}{t:<3} ⇒ {e}" + ("/M1" if g == "Scalping" else "") for g, (t, e) in FIBO.items()]
+        box = ["┌── PETA TIMEFRAME FIBO ──┐", *rows, "└" + "─" * 25 + "┘"]
+        text += ["", *(f"<code>{line}</code>" for line in box)]
+    return "\n".join(text)
+
+
+def send_panel(chat, kb):
+    """Kirim banner + teks + tombol dalam satu pesan. Tanpa banner, panel tetap muncul sebagai teks."""
+    def _worker():
+        data = {"chat_id": chat, "caption": panel_text(), "parse_mode": "HTML", "reply_markup": kb}
+        try:
+            if "id" in _BANNER_ID:
+                api("sendPhoto", photo=_BANNER_ID["id"], **data)
+                return
+            b = uuid.uuid4().hex
+            body = b"".join(f'--{b}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode()
+                            for k, v in data.items())
+            body += (f'--{b}\r\nContent-Disposition: form-data; name="photo"; filename="banner.jpg"\r\n'
+                     "Content-Type: image/jpeg\r\n\r\n").encode() + BANNER.read_bytes() + f"\r\n--{b}--\r\n".encode()
+            url = f"https://api.telegram.org/bot{os.getenv('TELEGRAM_BOT_TOKEN', '')}/sendPhoto"
+            res = json.loads(http(url, body, {"Content-Type": f"multipart/form-data; boundary={b}"}, timeout=60))
+            _BANNER_ID["id"] = res["result"]["photo"][-1]["file_id"]
+        except Exception as ex:
+            print("[PANEL] banner gagal:", type(ex).__name__, getattr(ex, "code", ""))
+            try:
+                api("sendMessage", chat_id=chat, text=panel_text(), parse_mode="HTML", reply_markup=kb)
+            except Exception as ex2:
+                print("[PANEL] panel gagal:", type(ex2).__name__, getattr(ex2, "code", ""))
+    threading.Thread(target=_worker, daemon=True).start()
 
 
 def api(method, **data):
@@ -498,7 +531,7 @@ def panel(st, wait=0):
                         kb = keyboard(cfg)
                         st["offset"] = uid
                     print(f"[PANEL] Fast /start -> chat_id={chat}")
-                    _api_bg("sendMessage", chat_id=chat, text="⚙️ Panel Gold Run", reply_markup=kb)
+                    send_panel(chat, kb)
                 else:
                     with STATE_LOCK:
                         st["offset"] = uid
@@ -508,10 +541,12 @@ def panel(st, wait=0):
                 with STATE_LOCK:
                     kb = keyboard(cfg)
                     st["offset"] = uid
-                show = "PETA TIMEFRAME" not in msg.get("text", "")
+                photo = "photo" in msg
+                show = "PETA TIMEFRAME" not in msg.get("caption" if photo else "text", "")
                 _api_bg("answerCallbackQuery", callback_query_id=q["id"])
-                _api_bg("editMessageText", chat_id=chat, message_id=msg["message_id"],
-                        text=panel_text(show), parse_mode="HTML", reply_markup=kb)
+                _api_bg("editMessageCaption" if photo else "editMessageText", chat_id=chat,
+                        message_id=msg["message_id"], parse_mode="HTML", reply_markup=kb,
+                        **{"caption" if photo else "text": panel_text(show)})
                 continue
             note = None
             error = start_error(cfg) if key == "run" else None     # cek data sebelum bot dinyalakan
