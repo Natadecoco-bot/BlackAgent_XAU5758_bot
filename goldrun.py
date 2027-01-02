@@ -1122,7 +1122,8 @@ def fibo_tick(st, c, events, now):
             telegram("Grafik sinyal (Mode : Fibo)", png, silent=True)
     elif not new and now - st.get("status_at", 0) >= 3600:
         st["status_at"] = now
-        telegram(f"ℹ️ Bot aktif (Fibo {PAIR}, entry {tf_name()}) | {wib(now)}\n{why}", silent=True)
+        info = aktif_message(cfg).replace("<b>", "").replace("</b>", "").replace("<i>", "").replace("</i>", "").replace("&amp;", "&")
+        telegram(f"{info}\n\n🔎 {why}\n🕒 {wib(now)}", silent=True) {PAIR}, entry {tf_name()}) | {wib(now)}\n{why}", silent=True)
 
 
 def fibo_test():
