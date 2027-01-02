@@ -13,6 +13,11 @@ PIP = 0.10
 PAIR = "XAUUSD"                        # diatur lewat tombol panel
 # simbol Twelve Data, simbol order flow Binance, nama aset, ukuran 1 lot (cek di broker Anda)
 PAIRS = {"XAUUSD": ("XAU/USD", "PAXGUSDT", "PAXG", 100), "BTCUSD": ("BTC/USD", "BTCUSDT", "BTC", 1)}
+FOREX = ("EURUSD GBPUSD USDJPY USDCHF AUDUSD USDCAD NZDUSD EURGBP EURJPY EURCHF EURAUD EURCAD EURNZD GBPJPY "
+         "GBPCHF GBPAUD GBPCAD GBPNZD AUDJPY AUDCHF AUDCAD AUDNZD NZDJPY NZDCHF NZDCAD CADJPY CADCHF CHFJPY").split()
+for _p in FOREX:             # order flow hanya ada untuk EURUSD (pasar EURUSDT Binance)
+    PAIRS[_p] = (f"{_p[:3]}/{_p[3:]}", "EURUSDT" if _p == "EURUSD" else None, _p[:3], 100000)
+DP, QUOTE_USD, _RATES = 2, 1.0, {}
 EQUITY = float(os.getenv("ACCOUNT_EQUITY") or "10000")
 RISK_PCT = float(os.getenv("RISK_PCT") or "0.5")
 SPREAD = float(os.getenv("SPREAD_PIPS") or "1.5")
@@ -97,23 +102,51 @@ def load_news():
         except Exception:
             if not old:
                 raise
-    return [{"t": datetime.fromisoformat(e["date"]).timestamp(), "title": e["title"]}
-            for e in old["data"] if e.get("country") == "USD" and e["impact"] == "High"]
+    return [{"t": datetime.fromisoformat(e["date"]).timestamp(), "title": e["title"], "country": e["country"]}
+            for e in old["data"] if e["impact"] == "High"]
 
 
 # ---------- 1. regime & spread guard ----------
+def quote_usd(price):
+    """Nilai 1 unit mata uang kedua dalam USD, untuk hitung lot."""
+    base, quote = PAIR[:3], PAIR[3:]
+    if quote == "USD":
+        return 1.0
+    if base == "USD":
+        return 1 / price
+    if quote not in _RATES or time.time() - _RATES[quote][0] > 3600:
+        direct = quote in ("GBP", "AUD", "NZD", "EUR")
+        q = {"symbol": f"{quote}/USD" if direct else f"USD/{quote}", "apikey": os.environ["TWELVEDATA_API_KEY"]}
+        v = float(json.loads(http("https://api.twelvedata.com/price?" + urllib.parse.urlencode(q)))["price"])
+        _RATES[quote] = (time.time(), v if direct else 1 / v)
+    return _RATES[quote][1]
+
+
 def set_pip(c):
-    """Emas: 1 pip = $0.10. BTC: 1 pip = 0,005% harga (perkiraan sendiri, belum diuji)."""
-    global PIP
-    PIP = 0.10 if PAIR == "XAUUSD" else round(c[-1]["c"] * 0.00005, 2)
+    """Emas $0.10; BTC 0,005% harga; pasangan JPY 0.01; forex lain 0.0001."""
+    global PIP, QUOTE_USD
+    price = c[-1]["c"]
+    if PAIR == "XAUUSD":
+        PIP = 0.10
+    elif PAIR == "BTCUSD":
+        PIP = round(price * 0.00005, 2)
+    else:
+        PIP = 0.01 if PAIR.endswith("JPY") else 0.0001
+    try:
+        QUOTE_USD = quote_usd(price) if PAIR in FOREX else 1.0
+    except Exception as ex:
+        print("[KURS]", type(ex).__name__)
+        QUOTE_USD = 0                                     # lot tidak bisa dihitung
 
 
 def lot_size(risk):
-    return int(EQUITY * RISK_PCT / 100 / ((risk + SPREAD * PIP) * PAIRS[PAIR][3]) * 100) / 100
+    if not QUOTE_USD:
+        return 0
+    return int(EQUITY * RISK_PCT / 100 / ((risk + SPREAD * PIP) * PAIRS[PAIR][3] * QUOTE_USD) * 100) / 100
 
 
 def entry_warning():
-    if PAIR == "XAUUSD":
+    if PAIR != "BTCUSD":
         return "⛔ Jangan entry jika spread >5 pips atau harga sudah jauh >5 pips.\n"
     return f"⛔ Jangan entry jika spread >${5 * PIP:.0f} atau harga sudah jauh >${5 * PIP:.0f}.\n"
 
@@ -123,7 +156,7 @@ def guard(c, now, events=()):
     if PAIR == "XAUUSD" and TF < 3600 and "03:45" <= hm < "07:00":
         return "likuiditas tipis / transisi sesi"
     for e in events:
-        if e["t"] - 300 <= now <= e["t"] + 900:
+        if e.get("country", "USD") in ("USD", PAIR[:3], PAIR[3:]) and e["t"] - 300 <= now <= e["t"] + 900:
             return f"news besar: {e['title']}"
     a = atr(c) / PIP
     if a < ATR_MIN:
@@ -197,7 +230,7 @@ def chart(o, c):
             ax.vlines(i, min(x["o"], x["c"]), max(x["o"], x["c"]), color=col, lw=4)
         for key, col in (("entry", "orange"), ("sl", "red"), ("tp1", "green"), ("tp2", "green")):
             ax.axhline(o[key], color=col, ls="--", lw=1)
-            ax.text(51, o[key], f"{key.upper()} {o[key]:.2f}", fontsize=8, va="center",
+            ax.text(51, o[key], f"{key.upper()} {o[key]:.{DP}f}", fontsize=8, va="center",
                     color="white", bbox={"fc": col, "ec": "none", "pad": 2})
         ax.set_xlim(-1, 66)
         ax.set_xticks([])
@@ -214,15 +247,15 @@ def chart(o, c):
 
 def signal_message(o, now):
     lot = f"{o['lot']:.2f}" if o["lot"] >= 0.01 else "modal terlalu kecil, LEWATI"
-    return (f"⚡ SINYAL MASUK\nMode : Order Flow (Filtered)\n{o['type']} {PAIR} {tf_name()}\n🟡 Entry: ±{o['entry']:.2f}\n"
-            f"🔴 SL: {o['sl']:.2f}\n🟢 TP1: {o['tp1']:.2f} (tutup 50%)\n🟢 TP2: {o['tp2']:.2f}\n"
+    return (f"⚡ SINYAL MASUK\nMode : Order Flow (Filtered)\n{o['type']} {PAIR} {tf_name()}\n🟡 Entry: ±{o['entry']:.{DP}f}\n"
+            f"🔴 SL: {o['sl']:.{DP}f}\n🟢 TP1: {o['tp1']:.{DP}f} (tutup 50%)\n🟢 TP2: {o['tp2']:.{DP}f}\n"
             f"Lot: {lot}\nAlasan: {o['why']}\n"
             f"{entry_warning()}"
             f"Candle tutup {wib(o['t'] + TF)}, dikirim {wib(now)}\n⚠️ Note : Take care of your health and manage your finances..")
 
 
 def follow_up(o, c):
-    head = f"Mode : Order Flow\n{o['type']} @ {o['entry']:.2f}: "
+    head = f"Mode : Order Flow\n{o['type']} @ {o['entry']:.{DP}f}: "
     closes = [x["c"] for x in c]
     try:
         f = fetch_flow(4)
@@ -230,13 +263,13 @@ def follow_up(o, c):
     except Exception:
         same = False
     return head + {
-        "SL": f"⛔ kena SL {o['sl']:.2f}. Harga bergerak melawan order flow.\nJangan Entry, tunggu sinyal baru.",
-        "TP1": (f"🎯 kena TP1 {o['tp1']:.2f}. Geser SL ke entry.\n"
+        "SL": f"⛔ kena SL {o['sl']:.{DP}f}. Harga bergerak melawan order flow.\nJangan Entry, tunggu sinyal baru.",
+        "TP1": (f"🎯 kena TP1 {o['tp1']:.{DP}f}. Geser SL ke entry.\n"
                 + ("✅ LANJUT sisa 50%: order flow masih searah." if same
                    else "💰 TUTUP KEUNTUNGAN: order flow tidak lagi searah.")),
-        "TP2": f"🎯 kena TP2 {o['tp2']:.2f}.\n💰 TUTUP KEUNTUNGAN: target akhir tercapai.",
+        "TP2": f"🎯 kena TP2 {o['tp2']:.{DP}f}.\n💰 TUTUP KEUNTUNGAN: target akhir tercapai.",
         "BE": "➖ sisa posisi kembali ke entry. Tutup.",
-        "TIME": f"⏱️ Batas waktu habis. Tutup di ±{closes[-1]:.2f}."}[o["status"]]
+        "TIME": f"⏱️ Batas waktu habis. Tutup di ±{closes[-1]:.{DP}f}."}[o["status"]]
 
 
 def count(st, mode, before, status):
@@ -289,7 +322,7 @@ def tick(st, c, events, now):
     if st.get("trades", 0) >= MAX_TRADES_DAY:
         return
     cfg = {**DEFAULT, **st.get("cfg", {})}
-    if not (cfg.get("running") and cfg["of"]):
+    if not (cfg.get("running") and cfg["of"] and PAIRS[PAIR][1]):
         return
     block = guard(c, now, events)
     if block:
@@ -328,13 +361,15 @@ def fibo_allows(style, tf):
 def apply_cfg(cfg):
     global PAIR, TF, HOLD, SMC_RR, RR1, RR2, SL_MIN, SL_MAX, ATR_MIN, ATR_MAX
     PAIR = cfg["pair"]
+    global DP
+    DP = (3 if PAIR.endswith("JPY") else 5) if PAIR in FOREX else 2
     TF = TFS[cfg["tf"]]
     if cfg.get("fibo"):
         global FIBO_TREND
         trend, entry = fibo_tfs(cfg)
         FIBO_TREND, TF = TFS[trend], TFS[entry]
     rr1, rr2, sl_k, HOLD, srr1, srr2 = STYLES[cfg["style"]]
-    k = (TF / 300) ** 0.5                              # SL & ATR membesar sesuai timeframe
+    k = (TF / 300) ** 0.5 * (0.25 if PAIR in FOREX else 1)   # forex: SL & ATR dalam pips lebih kecil
     RR1, RR2, SMC_RR = rr1, rr2, (srr1, srr2)
     SL_MIN, SL_MAX, ATR_MIN, ATR_MAX = 25 * k * sl_k, 60 * k * sl_k, 10 * k, 60 * k
 
@@ -342,13 +377,26 @@ def apply_cfg(cfg):
 def keyboard(cfg):
     def btn(label, on, data):
         return {"text": label + (" ✓" if on else ""), "callback_data": data}
-    return json.dumps({"inline_keyboard": [
-        [btn(n, cfg["pair"] == n, "pair:" + n) for n in PAIRS],
-        [btn("Order Flow", cfg["of"], "of"), btn("SMC", cfg["smc"], "smc"), btn("Fibo", cfg["fibo"], "fibo")],
-        [btn(n, cfg["tf"] == n, "tf:" + n) for n in ("M1", "M5", "M15")],
-        [btn(n, cfg["tf"] == n, "tf:" + n) for n in ("M30", "H1", "H4")],
-        [btn(n, cfg["style"] == n, "style:" + n) for n in ("Scalping", "Intraday", "Swing")],
-        [btn("🚀 Jalankan Bot", cfg.get("running", False), "run")]]})
+
+    def grid(items, n=3):
+        return [items[i:i + n] for i in range(0, len(items), n)]
+    back = [btn("⬅️ Kembali", False, "menu:main")]
+    menu = cfg.get("menu", "main")
+    if menu == "forex":
+        rows = grid([btn(p, cfg["pair"] == p, "pair:" + p) for p in ["XAUUSD"] + FOREX]) + [back]
+    elif menu == "strategy":
+        rows = [[btn("Order Flow", cfg["of"], "of"), btn("SMC", cfg["smc"], "smc"), btn("Fibo", cfg["fibo"], "fibo")],
+                [btn(n, cfg["style"] == n, "style:" + n) for n in STYLES], back]
+    elif menu == "tf":
+        rows = grid([btn(n, cfg["tf"] == n, "tf:" + n) for n in TFS]) + [back]
+    else:
+        forex = cfg["pair"] != "BTCUSD"
+        rows = [[btn("💱 Forex" + (f": {cfg['pair']}" if forex else ""), forex, "menu:forex"),
+                 btn("₿ BTC", not forex, "pair:BTCUSD")],
+                [btn("📊 Strategi", False, "menu:strategy")],
+                [btn(f"⏱ Timeframe: {cfg['tf']}", False, "menu:tf")],
+                [btn("🚀 Jalankan Bot", cfg.get("running", False), "run")]]
+    return json.dumps({"inline_keyboard": rows})
 
 
 def api(method, **data):
@@ -391,6 +439,8 @@ def start_error(cfg):
         d = json.loads(http("https://api.twelvedata.com/time_series?" + urllib.parse.urlencode(q), timeout=8))
         if "values" not in d:
             return f"Twelve Data: {d.get('message', 'data kosong')}"
+        if cfg["of"] and not PAIRS[cfg["pair"]][1]:
+            return "Order Flow hanya untuk XAUUSD, BTCUSD, EURUSD. Matikan Order Flow, pakai SMC atau Fibo."
         if cfg["of"]:
             q = {"symbol": PAIRS[cfg["pair"]][1], "interval": BN_IV[tf], "limit": 1}
             http(FLOW_URL + "?" + urllib.parse.urlencode(q), timeout=8)
@@ -434,6 +484,7 @@ def panel(st, wait=0):
                 cmd = msg.get("text", "").strip().split()[0].split("@")[0].lower() if msg.get("text") else ""
                 if cmd in ("/start", "/panel"):
                     with STATE_LOCK:
+                        cfg["menu"] = "main"
                         kb = keyboard(cfg)
                         st["offset"] = uid
                     print(f"[PANEL] Fast /start -> chat_id={chat}")
@@ -446,10 +497,16 @@ def panel(st, wait=0):
             note = None
             error = start_error(cfg) if key == "run" else None     # cek data sebelum bot dinyalakan
             with STATE_LOCK:
-                if key == "pair" and val in PAIRS:
+                if key == "menu":
+                    cfg["menu"] = val
+                elif key == "pair" and val in PAIRS:
                     if val != cfg["pair"]:
                         cfg["pair"], cfg["running"] = val, False
-                        st.update(last=0, wait=0, smc_wait=0)
+                        if cfg["of"] and not PAIRS[val][1]:
+                            cfg["of"] = False
+                            cfg["smc"] = cfg["smc"] or not cfg["fibo"]
+                            note = f"Order Flow tidak tersedia untuk {val}."
+                        st.update(last=0, wait=0, smc_wait=0, fibo_wait=0)
                 elif key in ("of", "smc", "fibo"):
                     cfg[key] = not cfg[key]
                     cfg["running"] = False
@@ -484,8 +541,8 @@ def panel(st, wait=0):
                         pesan = f'Bot Aktif ✅ " {pilihan(cfg)} "'
                         if cfg["fibo"]:
                             pesan += "\nTren {}, entry {}".format(*fibo_tfs(cfg))
-                        if cfg["pair"] == "XAUUSD" and market_closed(time.time()):
-                            pesan += "\nPasar XAUUSD sedang tutup (akhir pekan). Sinyal muncul setelah pasar buka."
+                        if cfg["pair"] != "BTCUSD" and market_closed(time.time()):
+                            pesan += "\nPasar forex/emas sedang tutup (akhir pekan). Sinyal muncul setelah pasar buka."
                     _api_bg("sendMessage", chat_id=chat, text=pesan)
                 kb = keyboard(cfg)
                 st["offset"] = uid
@@ -581,7 +638,7 @@ def run(loop=False):
                         break                    # sudah terbaru, atau pasar tutup
                     time.sleep(2)
                 # data belum terbaru: beri jeda agar kuota Twelve Data tidak habis
-                next_try = 0 if c and c[-1]["t"] >= slot else time.time() + (300 if PAIR == "XAUUSD" and market_closed(now) else 30)
+                next_try = 0 if c and c[-1]["t"] >= slot else time.time() + (300 if PAIR != "BTCUSD" and market_closed(now) else 30)
                 if c and len(c) >= 200 and c[-1]["t"] > st.get("last", 0):
                     set_pip(c)
                     tick(st, c, events, time.time())
@@ -650,11 +707,11 @@ def flow_signal(c, flow):
     risk = max(risk, SL_MIN * PIP)
     lot = lot_size(risk)
     zone = "support" if s == 1 else "resistance"
-    return {"s": s, "type": "BUY" if s == 1 else "SELL", "t": t, "entry": round(entry, 2), "risk": risk,
-            "sl": round(entry - s * risk, 2), "tp1": round(entry + s * risk * RR1, 2),
-            "tp2": round(entry + s * risk * RR2, 2), "lot": lot, "status": "OPEN",
+    return {"s": s, "type": "BUY" if s == 1 else "SELL", "t": t, "entry": round(entry, DP), "risk": risk,
+            "sl": round(entry - s * risk, DP), "tp1": round(entry + s * risk * RR1, DP),
+            "tp2": round(entry + s * risk * RR2, DP), "lot": lot, "status": "OPEN",
             "rr1": RR1, "rr2": RR2, "hold_sec": HOLD * TF,
-            "why": (f"pantulan dari {zone} {level:.2f}, delta candle {now_d / now_v:+.0%} ({PAIRS[PAIR][2]} Binance)"
+            "why": (f"pantulan dari {zone} {level:.{DP}f}, delta candle {now_d / now_v:+.0%} ({PAIRS[PAIR][2]} Binance)"
                     + (", delta berbalik arah" if flip else ""))}, "OK"
 
 
@@ -775,11 +832,11 @@ def smc_setup(c):
         rr2 = round(liq, 1) if rr1 + 0.5 <= liq <= base + 2 else base
         price, edge = entry * s, w[j]["l"] * s
         return {"mode": "SMC", "s": s, "type": "BUY" if s == 1 else "SELL", "t": x["t"], "key": str(w[j]["t"]),
-                "entry": round(price, 2), "risk": risk, "sl": round(price - s * risk, 2),
-                "tp1": round(price + s * risk * rr1, 2), "tp2": round(price + s * risk * rr2, 2),
+                "entry": round(price, DP), "risk": risk, "sl": round(price - s * risk, DP),
+                "tp1": round(price + s * risk * rr1, DP), "tp2": round(price + s * risk * rr2, DP),
                 "rr1": rr1, "rr2": rr2, "hold_sec": 4 * HOLD * TF, "tf": TF, "status": "OPEN",
                 "lot": lot_size(risk),
-                "why": (f"bias {'bullish' if s == 1 else 'bearish'}, sweep {edge:.2f}, CHoCH {tf_name()}, retest {kind}"
+                "why": (f"bias {'bullish' if s == 1 else 'bearish'}, sweep {edge:.{DP}f}, CHoCH {tf_name()}, retest {kind}"
                         + (", masuk zona OTE" if 0.618 <= depth <= 0.79 else ""))}, "OK"
     return None, "belum ada sweep + CHoCH + retest POI"
 
@@ -801,8 +858,8 @@ def m1_confirm(m1, o):
 
 def smc_message(o, now):
     lot = f"{o['lot']:.2f}" if o["lot"] >= 0.01 else "modal terlalu kecil, LEWATI"
-    return (f"🧠 SINYAL MASUK\nMode : SMC\n{o['type']} {PAIR} {tf_name()}\n🟡 Entry: ±{o['entry']:.2f}\n🔴 SL: {o['sl']:.2f}\n"
-            f"🟢 TP1: {o['tp1']:.2f} ({o['rr1']}R, tutup 50%)\n🟢 TP2: {o['tp2']:.2f} ({o['rr2']}R)\nLot: {lot}\n"
+    return (f"🧠 SINYAL MASUK\nMode : SMC\n{o['type']} {PAIR} {tf_name()}\n🟡 Entry: ±{o['entry']:.{DP}f}\n🔴 SL: {o['sl']:.{DP}f}\n"
+            f"🟢 TP1: {o['tp1']:.{DP}f} ({o['rr1']}R, tutup 50%)\n🟢 TP2: {o['tp2']:.{DP}f} ({o['rr2']}R)\nLot: {lot}\n"
             f"Alasan: {o['why']}, konfirmasi entry\n{entry_warning()}"
             f"Dikirim {wib(now)}\n⚠️ DEMO dulu: belum terbukti.")
 
@@ -816,14 +873,14 @@ def smc_tick(st, c, events, now):
             if o["status"] != before:
                 new_day(st, x["t"] + TF)
                 count(st, "SMC", before, o["status"])
-                text = {"SL": f"⛔ kena SL {o['sl']:.2f}. Struktur setup batal.\nJangan Entry, tunggu sinyal baru.",
-                        "TP1": f"🎯 kena TP1 {o['tp1']:.2f}. Tutup 50%, geser SL ke entry.\n"
+                text = {"SL": f"⛔ kena SL {o['sl']:.{DP}f}. Struktur setup batal.\nJangan Entry, tunggu sinyal baru.",
+                        "TP1": f"🎯 kena TP1 {o['tp1']:.{DP}f}. Tutup 50%, geser SL ke entry.\n"
                                + ("✅ LANJUT sisa: struktur besar masih searah." if structure(c, 3 * TF) == o["s"]
                                   else "💰 TUTUP KEUNTUNGAN: struktur besar tidak searah."),
-                        "TP2": f"🎯 kena TP2 {o['tp2']:.2f}.\n💰 TUTUP KEUNTUNGAN: target likuiditas tercapai.",
+                        "TP2": f"🎯 kena TP2 {o['tp2']:.{DP}f}.\n💰 TUTUP KEUNTUNGAN: target likuiditas tercapai.",
                         "BE": "➖ sisa posisi kembali ke entry. Tutup.",
-                        "TIME": f"⏱️ Batas waktu habis. Tutup di ±{x['c']:.2f}."}[o["status"]]
-                telegram(f"Mode : SMC\n{o['type']} @ {o['entry']:.2f}: {text}\n" + score(st))
+                        "TIME": f"⏱️ Batas waktu habis. Tutup di ±{x['c']:.{DP}f}."}[o["status"]]
+                telegram(f"Mode : SMC\n{o['type']} @ {o['entry']:.{DP}f}: {text}\n" + score(st))
             if r is not None:
                 if o["status"] == "SL":
                     st["smc_wait"] = x["t"] + TF + COOLDOWN_SEC
@@ -917,7 +974,7 @@ def fibo_setup(c):
     if size < 3 * a:
         return None, "ayunan terlalu kecil untuk ditarik Fibo"
     f50, f618, f786 = (high - size * r for r in (0.5, 0.618, 0.786))
-    zone = f"zona 50-61.8: {min(f50 * s, f618 * s):.2f} - {max(f50 * s, f618 * s):.2f}"
+    zone = f"zona 50-61.8: {min(f50 * s, f618 * s):.{DP}f} - {max(f50 * s, f618 * s):.{DP}f}"
     top = max((i for i, k in enumerate(w) if k["h"] >= high), default=None)
     if top is None or top >= len(w) - 1:
         return None, f"menunggu koreksi, {zone}"
@@ -941,17 +998,17 @@ def fibo_setup(c):
     trend_tf = next(k for k, v in TFS.items() if v == FIBO_TREND)
     return {"mode": "FIBO", "s": s, "type": "BUY" if s == 1 else "SELL", "t": x["t"],
             "key": f"{PAIR}-{FIBO_TREND}-{bars[il]['t']}-{bars[ih]['t']}",
-            "entry": round(entry * s, 2), "risk": risk, "sl": round(sl * s, 2),
-            "tp1": round(tp1 * s, 2), "tp2": round(tp2 * s, 2),
+            "entry": round(entry * s, DP), "risk": risk, "sl": round(sl * s, DP),
+            "tp1": round(tp1 * s, DP), "tp2": round(tp2 * s, DP),
             "rr1": round((tp1 - entry) / risk, 1), "rr2": round((tp2 - entry) / risk, 1),
             "hold_sec": 4 * HOLD * TF, "status": "OPEN", "lot": lot_size(risk),
-            "why": f"tren {trend_tf}, Fibo {low * s:.2f} ke {high * s:.2f}, {zone}, {kind}"}, "OK"
+            "why": f"tren {trend_tf}, Fibo {low * s:.{DP}f} ke {high * s:.{DP}f}, {zone}, {kind}"}, "OK"
 
 
 def fibo_message(o, now):
     lot = f"{o['lot']:.2f}" if o["lot"] >= 0.01 else "modal terlalu kecil, LEWATI"
-    return (f"📐 SINYAL MASUK\nMode : Fibo\n{o['type']} {PAIR} {tf_name()}\n🟡 Entry: ±{o['entry']:.2f}\n🔴 SL: {o['sl']:.2f}\n"
-            f"🟢 TP1: {o['tp1']:.2f} ({o['rr1']}R, tutup 50%)\n🟢 TP2: {o['tp2']:.2f} ({o['rr2']}R)\nLot: {lot}\n"
+    return (f"📐 SINYAL MASUK\nMode : Fibo\n{o['type']} {PAIR} {tf_name()}\n🟡 Entry: ±{o['entry']:.{DP}f}\n🔴 SL: {o['sl']:.{DP}f}\n"
+            f"🟢 TP1: {o['tp1']:.{DP}f} ({o['rr1']}R, tutup 50%)\n🟢 TP2: {o['tp2']:.{DP}f} ({o['rr2']}R)\nLot: {lot}\n"
             f"Alasan: {o['why']}\n{entry_warning()}Dikirim {wib(now)}\n⚠️ DEMO dulu: belum terbukti.")
 
 
@@ -964,12 +1021,12 @@ def fibo_tick(st, c, events, now):
             if o["status"] != before:
                 new_day(st, x["t"] + TF)
                 count(st, "Fibo", before, o["status"])
-                text = {"SL": f"⛔ kena SL {o['sl']:.2f}. Ayunan Fibo batal.",
-                        "TP1": f"🎯 kena TP1 {o['tp1']:.2f}. Tutup 50%, geser SL ke entry.",
-                        "TP2": f"🎯 kena TP2 {o['tp2']:.2f}. Tutup semua.",
+                text = {"SL": f"⛔ kena SL {o['sl']:.{DP}f}. Ayunan Fibo batal.",
+                        "TP1": f"🎯 kena TP1 {o['tp1']:.{DP}f}. Tutup 50%, geser SL ke entry.",
+                        "TP2": f"🎯 kena TP2 {o['tp2']:.{DP}f}. Tutup semua.",
                         "BE": "➖ sisa posisi kembali ke entry. Tutup.",
-                        "TIME": f"⏱️ Batas waktu habis. Tutup di ±{x['c']:.2f}."}[o["status"]]
-                telegram(f"Mode : Fibo\n{o['type']} @ {o['entry']:.2f}: {text}\n" + score(st))
+                        "TIME": f"⏱️ Batas waktu habis. Tutup di ±{x['c']:.{DP}f}."}[o["status"]]
+                telegram(f"Mode : Fibo\n{o['type']} @ {o['entry']:.{DP}f}: {text}\n" + score(st))
             if r is not None:
                 if o["status"] == "SL":
                     st["fibo_wait"] = x["t"] + TF + COOLDOWN_SEC
@@ -1042,7 +1099,7 @@ if __name__ == "__main__":
         png = chart(demo, c)
         if png:
             telegram(f"Grafik candle asli s/d {wib(c[-1]['t'] + 300)}. Garis hanya CONTOH, BUKAN SINYAL.", png)
-        telegram(f"✅ Tes: data masuk, {PAIR} {c[-1]['c']:.2f}\nStatus guard: {guard(c, time.time()) or 'lolos'}\n"
+        telegram(f"✅ Tes: data masuk, {PAIR} {c[-1]['c']:.{DP}f}\nStatus guard: {guard(c, time.time()) or 'lolos'}\n"
                  f"Sinyal sekarang: hanya dari order flow (filtered)")
         try:
             f = fetch_flow()
