@@ -11,7 +11,7 @@ from pathlib import Path
 PIP = 0.10
 EQUITY = float(os.getenv("ACCOUNT_EQUITY") or "10000")
 RISK_PCT = float(os.getenv("RISK_PCT") or "0.5")
-SPREAD = float(os.getenv("SPREAD_PIPS") or "4.0")
+SPREAD = float(os.getenv("SPREAD_PIPS") or "1.5")
 RR1, RR2 = 1.0, 1.8                    # TP1 tutup 50%, SL ke entry; sisanya TP2
 SL_MIN, SL_MAX = 25, 60                # pips
 ATR_MIN, ATR_MAX = 10, 60              # pips
@@ -25,7 +25,7 @@ BN_IV = dict(zip(TFS.values(), ("1m", "5m", "15m", "30m", "1h", "4h")))
 # gaya: RR1, RR2 order flow, pengali SL, batas candle, RR1 & RR2 SMC
 STYLES = {"Scalping": (1.0, 1.8, 1.0, 12, 2.0, 3.0), "Intraday": (1.5, 3.0, 1.5, 32, 2.0, 4.0),
           "Swing": (2.0, 4.0, 2.0, 120, 3.0, 5.0)}
-DEFAULT = {"xau": True, "of": True, "smc": True, "tf": "M5", "style": "Scalping"}
+DEFAULT = {"xau": True, "of": True, "smc": True, "tf": "M5", "style": "Scalping", "running": False}
 STATE = Path("state.json")
 CAL_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
 
@@ -134,6 +134,7 @@ def track(o, x):
         o["status"] = "TIME"
         return r - cost
     return None
+
 
 def telegram(text, png=None, silent=False):
     token = os.getenv("TELEGRAM_BOT_TOKEN", "")
@@ -260,7 +261,7 @@ def tick(st, c, events, now):
     if st.get("trades", 0) >= MAX_TRADES_DAY:
         return
     cfg = {**DEFAULT, **st.get("cfg", {})}
-    if not (cfg["xau"] and cfg["of"]):
+    if not (cfg.get("running") and cfg["xau"] and cfg["of"]):
         return
     block = guard(c, now, events)
     if block:
@@ -304,7 +305,8 @@ def keyboard(cfg):
         [btn("Order Flow", cfg["of"], "of"), btn("SMC", cfg["smc"], "smc")],
         [btn(n, cfg["tf"] == n, "tf:" + n) for n in ("M1", "M5", "M15")],
         [btn(n, cfg["tf"] == n, "tf:" + n) for n in ("M30", "H1", "H4")],
-        [btn(n, cfg["style"] == n, "style:" + n) for n in ("Scalping", "Intraday", "Swing")]]})
+        [btn(n, cfg["style"] == n, "style:" + n) for n in ("Scalping", "Intraday", "Swing")],
+        [btn("🚀 Jalankan Bot", cfg.get("running", False), "run")]]})
 
 
 def api(method, **data):
@@ -338,10 +340,27 @@ def panel(st, wait=0):
             key, _, val = q["data"].partition(":")
             if key in ("xau", "of", "smc"):
                 cfg[key] = not cfg[key]
+                cfg["running"] = False  # perlu klik Jalankan Bot lagi setelah ubah setting
             elif (key == "tf" and val in TFS) or (key == "style" and val in STYLES):
                 if key == "tf" and val != cfg["tf"]:
                     st.update(last=0, wait=0, smc_wait=0)
                 cfg[key] = val
+                cfg["running"] = False
+            elif key == "run":
+                if not cfg["xau"] or not (cfg["of"] or cfg["smc"]):
+                    try:
+                        api("answerCallbackQuery", callback_query_id=q["id"],
+                            text="Pilih XAUUSD dan minimal 1 strategi!", show_alert=True)
+                    except Exception:
+                        pass
+                    continue
+                cfg["running"] = True
+                st.update(last=0, wait=0, smc_wait=0)
+                strategi = " & ".join(
+                    name for on, name in ((cfg["of"], "Order Flow"), (cfg["smc"], "SMC")) if on
+                )
+                pesan = f'Bot aktif ✅ " {strategi}, {cfg["tf"]}, {cfg["style"]} "'
+                api("sendMessage", chat_id=chat, text=pesan)
             try:
                 api("answerCallbackQuery", callback_query_id=q["id"], text="Tersimpan")
             except Exception:
@@ -639,7 +658,7 @@ def smc_tick(st, c, events, now):
     if o or now - (c[-1]["t"] + TF) > 600 or now < st.get("smc_wait", 0) or guard(c, now, events):
         return
     cfg = {**DEFAULT, **st.get("cfg", {})}
-    if not (cfg["xau"] and cfg["smc"]):
+    if not (cfg.get("running") and cfg["xau"] and cfg["smc"]):
         return
     new, why = smc_setup(c)
     if not new or new["key"] == st.get("smc_done"):
