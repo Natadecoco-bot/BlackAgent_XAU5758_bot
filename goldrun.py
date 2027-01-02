@@ -304,43 +304,55 @@ def fetch_flow(limit=10, end=None):
     return {k[0] // 1000: (2 * float(k[9]) - float(k[5]), float(k[5])) for k in rows}
 
 
+def zones(c):
+    """Swing support dan resistance dari 120 candle, tidak termasuk 3 candle terakhir."""
+    w, sup, res = c[-123:-3], [], []
+    for i in range(3, len(w) - 3):
+        near = w[i - 3:i + 4]
+        if w[i]["l"] == min(x["l"] for x in near):
+            sup.append(w[i]["l"])
+        if w[i]["h"] == max(x["h"] for x in near):
+            res.append(w[i]["h"])
+    return sup, res
+
+
 def flow_signal(c, flow):
-    """Order flow lebih ketat: delta dominan + lonjakan volume + konfirmasi arah candle & EMA."""
-    t = c[-1]["t"]
+    """Harga menguji zona S/R lalu delta berbalik mendukung pantulan. Aturan sendiri, belum terbukti."""
+    t, x, a = c[-1]["t"], c[-1], atr(c)
     rows = [flow.get(t - 300 * i) for i in range(23)]
     if None in rows:
         return None, "data order flow belum lengkap"
-    d, v = sum(r[0] for r in rows[:3]), sum(r[1] for r in rows[:3])
-    usual = 3 * sum(r[1] for r in rows[3:]) / 20
-    if not v or usual <= 0 or v < usual * VOL_MULT:
-        return None, f"volume order flow kurang kuat ({v:.2f} < {usual * VOL_MULT:.2f} PAXG)"
-    ratio, s = d / v, 1 if d > 0 else -1
-    if abs(ratio) < FLOW_MIN:
-        return None, f"delta belum cukup kuat ({ratio:+.0%})"
-    # 2 dari 3 candle terakhir harus searah delta
-    if sum(1 for r in rows[:3] if r[0] * s > 0) < 2 or rows[0][0] * s <= 0:
-        return None, "delta candle terakhir tidak konsisten"
-    # Konfirmasi struktur harga M5 (EMA 20 & arah body candle terakhir)
-    closes = [x["c"] for x in c[-60:]]
-    ema20 = ema(closes, 20)
-    candle_dir = 1 if c[-1]["c"] > c[-1]["o"] else (-1 if c[-1]["c"] < c[-1]["o"] else 0)
-    if candle_dir != s:
-        return None, "body candle M5 tidak searah order flow"
-    if (s == 1 and c[-1]["c"] < ema20) or (s == -1 and c[-1]["c"] > ema20):
-        return None, "harga melawan EMA20 M5"
-
-    entry, risk = c[-1]["c"], min(max(1.4 * atr(c), SL_MIN * PIP), SL_MAX * PIP)
+    vol, usual = sum(r[1] for r in rows[:3]), 3 * sum(r[1] for r in rows[3:]) / 20
+    if not vol or vol < usual:
+        return None, f"volume order flow sepi ({vol:.2f} PAXG)"
+    sup, res = zones(c)
+    low, high = min(k["l"] for k in c[-3:]), max(k["h"] for k in c[-3:])
+    s, level = 0, None
+    hit = [z for z in sup if abs(low - z) <= 0.3 * a and x["c"] > z]
+    if hit and x["c"] > x["o"]:
+        s, level = 1, max(hit)
+    hit = [z for z in res if abs(high - z) <= 0.3 * a and x["c"] < z]
+    if not s and hit and x["c"] < x["o"]:
+        s, level = -1, min(hit)
+    if not s:
+        return None, "harga belum memantul dari zona S/R"
+    now_d, now_v = rows[0]
+    before = sum(r[0] for r in rows[1:4])
+    if not now_v or now_d * s / now_v < 0.2:
+        return None, "delta belum mendukung pantulan"
+    flip = before * s < 0
+    entry = x["c"]
+    risk = (entry - ((low if s == 1 else high) - s * 0.2 * a)) * s
+    if risk > SL_MAX * PIP:
+        return None, "SL terlalu jauh"
+    risk = max(risk, SL_MIN * PIP)
     lot = int(EQUITY * RISK_PCT / 100 / ((risk / PIP + SPREAD) * 10) * 100) / 100
-    side = "pembeli" if s == 1 else "penjual"
-    return {
-        "s": s, "type": "BUY" if s == 1 else "SELL", "t": t,
-        "entry": round(entry, 2), "risk": risk,
-        "sl": round(entry - s * risk, 2),
-        "tp1": round(entry + s * risk * RR1, 2),
-        "tp2": round(entry + s * risk * RR2, 2),
-        "lot": lot, "status": "OPEN",
-        "why": (f"{side} agresif PAXG: delta {ratio:+.0%}, vol {v:.2f} ({v/usual:.1f}x avg), EMA20 ok")
-    }, "OK"
+    zone = "support" if s == 1 else "resistance"
+    return {"s": s, "type": "BUY" if s == 1 else "SELL", "t": t, "entry": round(entry, 2), "risk": risk,
+            "sl": round(entry - s * risk, 2), "tp1": round(entry + s * risk * RR1, 2),
+            "tp2": round(entry + s * risk * RR2, 2), "lot": lot, "status": "OPEN",
+            "why": (f"pantulan dari {zone} {level:.2f}, delta candle {now_d / now_v:+.0%} (PAXG Binance)"
+                    + (", delta berbalik arah" if flip else ""))}, "OK"
 
 
 def flow_history(first, end):
