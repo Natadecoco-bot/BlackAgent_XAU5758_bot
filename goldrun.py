@@ -18,6 +18,14 @@ ATR_MIN, ATR_MAX = 10, 60              # pips
 MAX_TRADES_DAY = int(os.getenv("MAX_TRADES_DAY") or "100")
 COOLDOWN_SEC = int(os.getenv("COOLDOWN_SEC") or "300")
 WIB = timezone(timedelta(hours=7))
+TF, HOLD, SMC_RR = 300, 12, (2.0, 3.0)          # diatur lewat tombol panel
+TFS = {"M1": 60, "M5": 300, "M15": 900, "M30": 1800, "H1": 3600, "H4": 14400}
+TD_IV = dict(zip(TFS.values(), ("1min", "5min", "15min", "30min", "1h", "4h")))
+BN_IV = dict(zip(TFS.values(), ("1m", "5m", "15m", "30m", "1h", "4h")))
+# gaya: RR1, RR2 order flow, pengali SL, batas candle, RR1 & RR2 SMC
+STYLES = {"Scalping": (1.0, 1.8, 1.0, 12, 2.0, 3.0), "Intraday": (1.5, 3.0, 1.5, 32, 2.0, 4.0),
+          "Swing": (2.0, 4.0, 2.0, 120, 3.0, 5.0)}
+DEFAULT = {"xau": True, "of": True, "smc": True, "tf": "M5", "style": "Scalping"}
 STATE = Path("state.json")
 CAL_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
 
@@ -33,7 +41,7 @@ def wib(ts):
 
 
 def fetch_candles(size=600, end=None):
-    q = {"symbol": "XAU/USD", "interval": "5min", "outputsize": size, "timezone": "UTC",
+    q = {"symbol": "XAU/USD", "interval": TD_IV[TF], "outputsize": size, "timezone": "UTC",
          "apikey": os.environ["TWELVEDATA_API_KEY"], **({"end_date": end} if end else {})}
     d = json.loads(http("https://api.twelvedata.com/time_series?" + urllib.parse.urlencode(q)))
     if "values" not in d:
@@ -41,7 +49,7 @@ def fetch_candles(size=600, end=None):
     out = []
     for r in reversed(d["values"]):
         t = int(datetime.fromisoformat(r["datetime"]).replace(tzinfo=timezone.utc).timestamp())
-        if t + 300 <= time.time():
+        if t + TF <= time.time():
             out.append({"t": t, **{k[0]: float(r[k]) for k in ("open", "high", "low", "close")}})
     return out
 
@@ -88,7 +96,7 @@ def load_news():
 # ---------- 1. regime & spread guard ----------
 def guard(c, now, events=()):
     hm = datetime.fromtimestamp(now, WIB).strftime("%H:%M")
-    if "03:45" <= hm < "07:00":
+    if TF < 3600 and "03:45" <= hm < "07:00":
         return "likuiditas tipis / transisi sesi"
     for e in events:
         if e["t"] - 300 <= now <= e["t"] + 900:
@@ -120,7 +128,7 @@ def track(o, x):
     if o["status"] == "TP1" and (best - o["tp2"]) * s >= 0:
         o["status"] = "TP2"
         return 0.5 * (rr1 + rr2) - cost
-    if x["t"] - o["t"] >= o.get("hold", 12) * 300:
+    if x["t"] - o["t"] >= o.get("hold_sec", o.get("hold", 12) * 300):
         now_r = (x["c"] - o["entry"]) * s / o["risk"]
         r = now_r if o["status"] == "OPEN" else 0.5 * (rr1 + now_r)
         o["status"] = "TIME"
@@ -166,7 +174,7 @@ def chart(o, c):
         ax.set_xlim(-1, 66)
         ax.set_xticks([])
         ax.yaxis.tick_right()
-        ax.set_title(f"{o.get('mode', 'ORDER FLOW')} | {o['type']} XAUUSD M5", color="white")
+        ax.set_title(f"{o.get('mode', 'ORDER FLOW')} | {o['type']} XAUUSD {tf_name()}", color="white")
         buf = io.BytesIO()
         fig.savefig(buf, format="png", dpi=110, facecolor="black")
         plt.close(fig)
@@ -178,11 +186,11 @@ def chart(o, c):
 
 def signal_message(o, now):
     lot = f"{o['lot']:.2f}" if o["lot"] >= 0.01 else "modal terlalu kecil, LEWATI"
-    return (f"⚡ SINYAL MASUK\nMode : Order Flow (Filtered)\n{o['type']} XAUUSD M5\n🟡 Entry: ±{o['entry']:.2f}\n"
+    return (f"⚡ SINYAL MASUK\nMode : Order Flow (Filtered)\n{o['type']} XAUUSD {tf_name()}\n🟡 Entry: ±{o['entry']:.2f}\n"
             f"🔴 SL: {o['sl']:.2f}\n🟢 TP1: {o['tp1']:.2f} (tutup 50%)\n🟢 TP2: {o['tp2']:.2f}\n"
             f"Lot: {lot}\nAlasan: {o['why']}\n"
             "⛔ Jangan entry jika spread >5 pips atau harga sudah jauh >5 pips.\n"
-            f"Candle tutup {wib(o['t'] + 300)}, dikirim {wib(now)}\n⚠️ Note : Take care of your health and manage your finances..")
+            f"Candle tutup {wib(o['t'] + TF)}, dikirim {wib(now)}\n⚠️ Note : Take care of your health and manage your finances..")
 
 
 def follow_up(o, c):
@@ -190,7 +198,7 @@ def follow_up(o, c):
     closes = [x["c"] for x in c]
     try:
         f = fetch_flow(4)
-        same = sum(f.get(c[-1]["t"] - 300 * i, (0, 0))[0] for i in range(3)) * o["s"] > 0
+        same = sum(f.get(c[-1]["t"] - TF * i, (0, 0))[0] for i in range(3)) * o["s"] > 0
     except Exception:
         same = False
     return head + {
@@ -200,7 +208,7 @@ def follow_up(o, c):
                    else "💰 TUTUP KEUNTUNGAN: order flow tidak lagi searah.")),
         "TP2": f"🎯 kena TP2 {o['tp2']:.2f}.\n💰 TUTUP KEUNTUNGAN: target akhir tercapai.",
         "BE": "➖ sisa posisi kembali ke entry. Tutup.",
-        "TIME": f"⏱️ 1 jam habis. Tutup di ±{closes[-1]:.2f}."}[o["status"]]
+        "TIME": f"⏱️ Batas waktu habis. Tutup di ±{closes[-1]:.2f}."}[o["status"]]
 
 
 def count(st, mode, before, status):
@@ -237,19 +245,22 @@ def tick(st, c, events, now):
             before = o["status"]
             r = track(o, x)
             if o["status"] != before:
-                new_day(st, x["t"] + 300)
+                new_day(st, x["t"] + TF)
                 count(st, "Order Flow" if o.get("mode") != "SMC" else "SMC", before, o["status"])
                 telegram(follow_up(o, c) + "\n" + score(st))
             if r is not None:
                 if o["status"] == "SL":
-                    st["wait"] = x["t"] + 300 + COOLDOWN_SEC
+                    st["wait"] = x["t"] + TF + COOLDOWN_SEC
                 st["pos"] = o = None
                 break
     st["last"] = c[-1]["t"]
     new_day(st, now)
-    if o or now - (c[-1]["t"] + 300) > 600 or now < st.get("wait", 0):
+    if o or now - (c[-1]["t"] + TF) > 600 or now < st.get("wait", 0):
         return
     if st.get("trades", 0) >= MAX_TRADES_DAY:
+        return
+    cfg = {**DEFAULT, **st.get("cfg", {})}
+    if not (cfg["xau"] and cfg["of"]):
         return
     block = guard(c, now, events)
     if block:
@@ -272,6 +283,76 @@ def tick(st, c, events, now):
         telegram(f"ℹ️ Bot aktif | {wib(now)}\n{why}", silent=True)
 
 
+def tf_name():
+    return next(k for k, v in TFS.items() if v == TF)
+
+
+def apply_cfg(cfg):
+    global TF, HOLD, SMC_RR, RR1, RR2, SL_MIN, SL_MAX, ATR_MIN, ATR_MAX
+    TF = TFS[cfg["tf"]]
+    rr1, rr2, sl_k, HOLD, srr1, srr2 = STYLES[cfg["style"]]
+    k = (TF / 300) ** 0.5                              # SL & ATR membesar sesuai timeframe
+    RR1, RR2, SMC_RR = rr1, rr2, (srr1, srr2)
+    SL_MIN, SL_MAX, ATR_MIN, ATR_MAX = 25 * k * sl_k, 60 * k * sl_k, 10 * k, 60 * k
+
+
+def keyboard(cfg):
+    def btn(label, on, data):
+        return {"text": label + (" ✓" if on else ""), "callback_data": data}
+    return json.dumps({"inline_keyboard": [
+        [btn("XAUUSD", cfg["xau"], "xau")],
+        [btn("Order Flow", cfg["of"], "of"), btn("SMC", cfg["smc"], "smc")],
+        [btn(n, cfg["tf"] == n, "tf:" + n) for n in ("M1", "M5", "M15")],
+        [btn(n, cfg["tf"] == n, "tf:" + n) for n in ("M30", "H1", "H4")],
+        [btn(n, cfg["style"] == n, "style:" + n) for n in ("Scalping", "Intraday", "Swing")]]})
+
+
+def api(method, **data):
+    url = f"https://api.telegram.org/bot{os.getenv('TELEGRAM_BOT_TOKEN', '')}/{method}"
+    return json.loads(http(url, urllib.parse.urlencode(data).encode()) or b"{}")
+
+
+def panel(st, wait=0):
+    """Baca /start dan klik tombol. Hanya chat di TELEGRAM_CHAT_IDS. Return True jika ada aktivitas."""
+    allowed = {x.strip() for x in os.getenv("TELEGRAM_CHAT_IDS", "").split(",") if x.strip()}
+    try:
+        updates = api("getUpdates", offset=st.get("offset", 0), timeout=wait).get("result", [])
+    except Exception as ex:
+        print("[PANEL]", type(ex).__name__, getattr(ex, "code", ""))
+        return False
+    cfg = st["cfg"] = {**DEFAULT, **st.get("cfg", {})}
+    used = False
+    for u in updates:
+        st["offset"] = u["update_id"] + 1
+        q = u.get("callback_query")
+        msg = q["message"] if q else u.get("message", {})
+        chat = str(msg.get("chat", {}).get("id", ""))
+        if chat not in allowed:
+            continue
+        used = True
+        try:
+            if not q:
+                if msg.get("text", "").split("@")[0] in ("/start", "/panel"):
+                    api("sendMessage", chat_id=chat, text="⚙️ Panel Gold Run", reply_markup=keyboard(cfg))
+                continue
+            key, _, val = q["data"].partition(":")
+            if key in ("xau", "of", "smc"):
+                cfg[key] = not cfg[key]
+            elif (key == "tf" and val in TFS) or (key == "style" and val in STYLES):
+                if key == "tf" and val != cfg["tf"]:
+                    st.update(last=0, wait=0, smc_wait=0)
+                cfg[key] = val
+            try:
+                api("answerCallbackQuery", callback_query_id=q["id"], text="Tersimpan")
+            except Exception:
+                pass                                     # klik lama tidak bisa dijawab lagi
+            api("editMessageReplyMarkup", chat_id=chat, message_id=msg["message_id"], reply_markup=keyboard(cfg))
+        except Exception as ex:
+            print("[PANEL]", type(ex).__name__, getattr(ex, "code", ""))
+    apply_cfg(cfg)
+    return used
+
+
 def save(st):
     tmp = STATE.with_suffix(".tmp")
     tmp.write_text(json.dumps(st))
@@ -280,11 +361,21 @@ def save(st):
 
 def run(loop=False):
     st = json.loads(STATE.read_text()) if STATE.exists() else {}
+    apply_cfg({**DEFAULT, **st.get("cfg", {})})
+    if not loop:
+        if panel(st):                                    # tetap dengar sebentar agar klik berikutnya cepat
+            until = time.time() + 45
+            while time.time() < until:
+                if panel(st, 10):
+                    until = time.time() + 45
+        save(st)
     while True:
         try:
+            if loop and panel(st):
+                save(st)
             now = time.time()
-            slot = int(now // 300) * 300 - 300
-            if not loop or (st.get("last", 0) < slot and now % 300 >= 1):
+            slot = int(now // TF) * TF - TF
+            if not loop or (st.get("last", 0) < slot and now % TF >= 1):
                 try:
                     events = load_news()
                 except Exception as ex:
@@ -316,7 +407,7 @@ VOL_MULT = float(os.getenv("VOL_MULT") or "1.35")          # volume 3 candle >= 
 
 
 def fetch_flow(limit=10, end=None):
-    q = {"symbol": "PAXGUSDT", "interval": "5m", "limit": limit, **({"endTime": end * 1000} if end else {})}
+    q = {"symbol": "PAXGUSDT", "interval": BN_IV[TF], "limit": limit, **({"endTime": end * 1000} if end else {})}
     rows = json.loads(http(FLOW_URL + "?" + urllib.parse.urlencode(q)))
     return {k[0] // 1000: (2 * float(k[9]) - float(k[5]), float(k[5])) for k in rows}
 
@@ -336,7 +427,7 @@ def zones(c):
 def flow_signal(c, flow):
     """Harga menguji zona S/R lalu delta berbalik mendukung pantulan. Aturan sendiri, belum terbukti."""
     t, x, a = c[-1]["t"], c[-1], atr(c)
-    rows = [flow.get(t - 300 * i) for i in range(23)]
+    rows = [flow.get(t - TF * i) for i in range(23)]
     if None in rows:
         return None, "data order flow belum lengkap"
     vol, usual = sum(r[1] for r in rows[:3]), 3 * sum(r[1] for r in rows[3:]) / 20
@@ -368,6 +459,7 @@ def flow_signal(c, flow):
     return {"s": s, "type": "BUY" if s == 1 else "SELL", "t": t, "entry": round(entry, 2), "risk": risk,
             "sl": round(entry - s * risk, 2), "tp1": round(entry + s * risk * RR1, 2),
             "tp2": round(entry + s * risk * RR2, 2), "lot": lot, "status": "OPEN",
+            "rr1": RR1, "rr2": RR2, "hold_sec": HOLD * TF,
             "why": (f"pantulan dari {zone} {level:.2f}, delta candle {now_d / now_v:+.0%} (PAXG Binance)"
                     + (", delta berbalik arah" if flip else ""))}, "OK"
 
@@ -399,7 +491,7 @@ def orderflow_test():
                     wait = x["t"] + COOLDOWN_SEC
                 o = None
         w = c[i - 299:i + 1]
-        if not o and x["t"] + 300 >= wait and not guard(w, x["t"] + 300):
+        if not o and x["t"] + TF >= wait and not guard(w, x["t"] + TF):
             o, _ = flow_signal(w, flow)
     out = [f"UJI SINYAL ORDER FLOW {wib(c[0]['t'])} s/d {wib(c[-1]['t'])} (tanpa news)"]
     for label, part in (("Latih", [r for t, r in res if t < cut_t]), ("UJI", [r for t, r in res if t >= cut_t])):
@@ -429,7 +521,7 @@ def structure(c, sec):
         else:
             b = bars[k]
             b["h"], b["l"], b["c"] = max(b["h"], x["h"]), min(b["l"], x["l"]), x["c"]
-    if (c[-1]["t"] + 300) % sec:
+    if (c[-1]["t"] + TF) % sec:
         bars.pop(c[-1]["t"] // sec)             # candle belum lengkap
     w, hi, lo, trend = list(bars.values()), None, None, 0
     for i in range(4, len(w)):
@@ -447,12 +539,12 @@ def structure(c, sec):
 
 def smc_setup(c):
     """Return (setup | None, alasan). Logika ditulis untuk BUY; SELL memakai harga yang dicerminkan."""
-    hm = datetime.fromtimestamp(c[-1]["t"] + 300, WIB).hour
-    if hm < 14:
+    hm = datetime.fromtimestamp(c[-1]["t"] + TF, WIB).hour
+    if hm < 14 and TF <= 900:
         return None, "di luar sesi London/New York"
-    s = structure(c, 900)
-    if not s or structure(c, 3600) == -s:
-        return None, "bias M15/H1 belum searah"
+    s = structure(c, 3 * TF)
+    if not s or structure(c, 12 * TF) == -s:
+        return None, "bias timeframe besar belum searah"
     w = c[-150:]
     if s == -1:
         w = [{"t": x["t"], "o": -x["o"], "h": -x["l"], "l": -x["h"], "c": -x["c"]} for x in w]
@@ -481,16 +573,17 @@ def smc_setup(c):
         top = max(k_["h"] for k_ in w[k:n - 1])
         depth = (top - x["l"]) / (top - w[j]["l"]) if top > w[j]["l"] else 0
         entry = x["c"]
-        risk = max(entry - (w[j]["l"] - SPREAD * PIP - 0.1 * a), 25 * PIP)
-        if risk > 100 * PIP:
+        risk = max(entry - (w[j]["l"] - SPREAD * PIP - 0.1 * a), SL_MIN * PIP)
+        if risk > 1.7 * SL_MAX * PIP:
             return None, "SL SMC terlalu jauh"
         liq = (max(k_["h"] for k_ in w) - entry) / risk
-        rr2 = round(liq, 1) if 2.5 <= liq <= 5 else 3.0
+        rr1, base = SMC_RR
+        rr2 = round(liq, 1) if rr1 + 0.5 <= liq <= base + 2 else base
         price, edge = entry * s, w[j]["l"] * s
         return {"mode": "SMC", "s": s, "type": "BUY" if s == 1 else "SELL", "t": x["t"], "key": str(w[j]["t"]),
                 "entry": round(price, 2), "risk": risk, "sl": round(price - s * risk, 2),
-                "tp1": round(price + s * risk * 2, 2), "tp2": round(price + s * risk * rr2, 2),
-                "rr1": 2.0, "rr2": rr2, "hold": 48, "status": "OPEN",
+                "tp1": round(price + s * risk * rr1, 2), "tp2": round(price + s * risk * rr2, 2),
+                "rr1": rr1, "rr2": rr2, "hold_sec": 4 * HOLD * TF, "tf": TF, "status": "OPEN",
                 "lot": int(EQUITY * RISK_PCT / 100 / ((risk / PIP + SPREAD) * 10) * 100) / 100,
                 "why": (f"bias M15 {'bullish' if s == 1 else 'bearish'}, sweep {edge:.2f}, CHoCH M5, retest {kind}"
                         + (", masuk zona OTE" if 0.618 <= depth <= 0.79 else ""))}, "OK"
@@ -499,7 +592,7 @@ def smc_setup(c):
 
 def m1_confirm(m1, o):
     """Micro-CHoCH atau rejection di M1 pada akhir candle M5 pemicu."""
-    rows = [m1[t] for t in sorted(m1) if t < o["t"] + 300][-6:]
+    rows = [m1[t] for t in sorted(m1) if t < o["t"] + TF][-6:]
     if len(rows) < 6:
         return False
     x, s = rows[-1], o["s"]
@@ -514,9 +607,9 @@ def m1_confirm(m1, o):
 
 def smc_message(o, now):
     lot = f"{o['lot']:.2f}" if o["lot"] >= 0.01 else "modal terlalu kecil, LEWATI"
-    return (f"🧠 SINYAL MASUK\nMode : SMC\n{o['type']} XAUUSD\n🟡 Entry: ±{o['entry']:.2f}\n🔴 SL: {o['sl']:.2f}\n"
-            f"🟢 TP1: {o['tp1']:.2f} (2R, tutup 50%)\n🟢 TP2: {o['tp2']:.2f} ({o['rr2']}R)\nLot: {lot}\n"
-            f"Alasan: {o['why']}, konfirmasi M1\n⛔ Jangan entry jika spread >5 pips atau harga sudah jauh >5 pips.\n"
+    return (f"🧠 SINYAL MASUK\nMode : SMC\n{o['type']} XAUUSD {tf_name()}\n🟡 Entry: ±{o['entry']:.2f}\n🔴 SL: {o['sl']:.2f}\n"
+            f"🟢 TP1: {o['tp1']:.2f} ({o['rr1']}R, tutup 50%)\n🟢 TP2: {o['tp2']:.2f} ({o['rr2']}R)\nLot: {lot}\n"
+            f"Alasan: {o['why']}, konfirmasi entry\n⛔ Jangan entry jika spread >5 pips atau harga sudah jauh >5 pips.\n"
             f"Dikirim {wib(now)}\n⚠️ DEMO dulu: belum terbukti.")
 
 
@@ -527,29 +620,32 @@ def smc_tick(st, c, events, now):
             before = o["status"]
             r = track(o, x)
             if o["status"] != before:
-                new_day(st, x["t"] + 300)
+                new_day(st, x["t"] + TF)
                 count(st, "SMC", before, o["status"])
                 text = {"SL": f"⛔ kena SL {o['sl']:.2f}. Struktur setup batal.\nJangan Entry, tunggu sinyal baru.",
                         "TP1": f"🎯 kena TP1 {o['tp1']:.2f}. Tutup 50%, geser SL ke entry.\n"
-                               + ("✅ LANJUT sisa: struktur M15 masih searah." if structure(c, 900) == o["s"]
+                               + ("✅ LANJUT sisa: struktur M15 masih searah." if structure(c, 3 * TF) == o["s"]
                                   else "💰 TUTUP KEUNTUNGAN: struktur M15 tidak searah."),
                         "TP2": f"🎯 kena TP2 {o['tp2']:.2f}.\n💰 TUTUP KEUNTUNGAN: target likuiditas tercapai.",
                         "BE": "➖ sisa posisi kembali ke entry. Tutup.",
-                        "TIME": f"⏱️ 4 jam habis. Tutup di ±{x['c']:.2f}."}[o["status"]]
+                        "TIME": f"⏱️ Batas waktu habis. Tutup di ±{x['c']:.2f}."}[o["status"]]
                 telegram(f"Mode : SMC\n{o['type']} @ {o['entry']:.2f}: {text}\n" + score(st))
             if r is not None:
                 if o["status"] == "SL":
-                    st["smc_wait"] = x["t"] + 300 + COOLDOWN_SEC
+                    st["smc_wait"] = x["t"] + TF + COOLDOWN_SEC
                 st["smc"] = o = None
                 break
     new_day(st, now)
-    if o or now - (c[-1]["t"] + 300) > 600 or now < st.get("smc_wait", 0) or guard(c, now, events):
+    if o or now - (c[-1]["t"] + TF) > 600 or now < st.get("smc_wait", 0) or guard(c, now, events):
+        return
+    cfg = {**DEFAULT, **st.get("cfg", {})}
+    if not (cfg["xau"] and cfg["smc"]):
         return
     new, why = smc_setup(c)
     if not new or new["key"] == st.get("smc_done"):
         return
     try:
-        if not m1_confirm(fetch_m1(30), new):
+        if TF in (300, 900) and not m1_confirm(fetch_m1(30), new):
             print("[SMC] menunggu konfirmasi M1")
             return
     except Exception as ex:
@@ -588,13 +684,13 @@ def smc_test():
             if r is not None:
                 res.append((o["t"], r))
                 if o["status"] == "SL":
-                    wait = x["t"] + 300 + COOLDOWN_SEC
+                    wait = x["t"] + TF + COOLDOWN_SEC
                 o = None
         w = c[i - 599:i + 1]
-        if not o and x["t"] + 300 >= wait and not guard(w, x["t"] + 300):
+        if not o and x["t"] + TF >= wait and not guard(w, x["t"] + TF):
             new, _ = smc_setup(w)
             if new and new["key"] != done:
-                p = bisect.bisect_left(keys, new["t"] + 300)
+                p = bisect.bisect_left(keys, new["t"] + TF)
                 if m1_confirm({t: m1[t] for t in keys[max(0, p - 6):p]}, new):
                     o, done = new, new["key"]
     out = [f"UJI SMC {wib(first)} s/d {wib(c[-1]['t'])} (tanpa news)"]
