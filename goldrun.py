@@ -314,11 +314,20 @@ def api(method, **data):
     return json.loads(http(url, urllib.parse.urlencode(data).encode()) or b"{}")
 
 
+def ensure_polling():
+    """Hapus webhook lama agar getUpdates selalu bisa menerima /start & klik tombol."""
+    try:
+        api("deleteWebhook", drop_pending_updates="false")
+    except Exception as ex:
+        print("[WEBHOOK]", type(ex).__name__, getattr(ex, "code", ""))
+
+
 def panel(st, wait=0):
     """Baca /start dan klik tombol. Hanya chat di TELEGRAM_CHAT_IDS. Return True jika ada aktivitas."""
     allowed = {x.strip() for x in os.getenv("TELEGRAM_CHAT_IDS", "").split(",") if x.strip()}
     try:
-        updates = api("getUpdates", offset=st.get("offset", 0), timeout=wait).get("result", [])
+        res = api("getUpdates", offset=st.get("offset", 0), timeout=wait)
+        updates = res.get("result", [])
     except Exception as ex:
         print("[PANEL]", type(ex).__name__, getattr(ex, "code", ""))
         return False
@@ -329,12 +338,17 @@ def panel(st, wait=0):
         q = u.get("callback_query")
         msg = q["message"] if q else u.get("message", {})
         chat = str(msg.get("chat", {}).get("id", ""))
-        if chat not in allowed:
+        if not chat:
+            continue
+        if allowed and chat not in allowed:
+            print(f"[PANEL] Abaikan chat_id={chat} (tidak ada di TELEGRAM_CHAT_IDS={sorted(allowed)})")
             continue
         used = True
         try:
             if not q:
-                if msg.get("text", "").split("@")[0] in ("/start", "/panel"):
+                cmd = msg.get("text", "").strip().split()[0].split("@")[0].lower() if msg.get("text") else ""
+                if cmd in ("/start", "/panel"):
+                    print(f"[PANEL] Membalas {cmd} ke chat_id={chat}")
                     api("sendMessage", chat_id=chat, text="⚙️ Panel Gold Run", reply_markup=keyboard(cfg))
                 continue
             key, _, val = q["data"].partition(":")
@@ -379,8 +393,15 @@ def save(st):
 
 
 def run(loop=False):
+    if not os.getenv("TELEGRAM_BOT_TOKEN"):
+        print("[ERROR] TELEGRAM_BOT_TOKEN belum diset!")
+    if not os.getenv("TELEGRAM_CHAT_IDS"):
+        print("[WARN] TELEGRAM_CHAT_IDS kosong — semua chat_id akan diizinkan sementara untuk memudahkan cek ID.")
+    ensure_polling()
     st = json.loads(STATE.read_text()) if STATE.exists() else {}
     apply_cfg({**DEFAULT, **st.get("cfg", {})})
+    if loop:
+        print("[BOT] Mode --loop aktif. Menunggu /start dan klik tombol di Telegram...")
     if not loop:
         if panel(st):                                    # tetap dengar sebentar agar klik berikutnya cepat
             until = time.time() + 45
@@ -390,7 +411,7 @@ def run(loop=False):
         save(st)
     while True:
         try:
-            if loop and panel(st):
+            if loop and panel(st, 10):
                 save(st)
             now = time.time()
             slot = int(now // TF) * TF - TF
@@ -400,6 +421,7 @@ def run(loop=False):
                 except Exception as ex:
                     print("[NEWS]", ex)
                     events = []
+                c = []
                 for _ in range(5):
                     c = fetch_candles()
                     if c and c[-1]["t"] >= slot:
@@ -413,7 +435,7 @@ def run(loop=False):
         except Exception as ex:
             print("[ERROR]", type(ex).__name__, ex)
             if loop:
-                time.sleep(30)
+                time.sleep(10)
         if not loop:
             return
         time.sleep(1)
