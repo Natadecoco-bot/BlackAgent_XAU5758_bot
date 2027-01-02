@@ -395,26 +395,18 @@ def keyboard(cfg):
                  btn("₿ BTC", not forex, "pair:BTCUSD")],
                 [btn("📊 Strategi", False, "menu:strategy")],
                 [btn(f"⏱ Timeframe: {cfg['tf']}", False, "menu:tf")],
-                [btn("🚀 Jalankan Bot", cfg.get("running", False), "run")]]
+                [btn("🚀 Jalankan Bot", cfg.get("running", False), "run")],
+                [btn("📐 Map Timeframe Fibo", False, "map")]]
     return json.dumps({"inline_keyboard": rows})
 
 
-def fibo_map():
-    """Kotak peta timeframe Fibo (monospace) untuk ditampilkan di bawah panel."""
+def panel_text(show_map=False):
+    """Teks panel. Tiap baris peta memakai <code> agar rata, tanpa tombol salin kode."""
+    if not show_map:
+        return "⚙️ Panel Gold Run"
     rows = [f"  {g:<11}{t:<3} ⇒ {e}" + ("/M1" if g == "Scalping" else "") for g, (t, e) in FIBO.items()]
-    return "\n".join(["┌── PETA TIMEFRAME FIBO ──┐", *rows, "└" + "─" * 25 + "┘"])
-
-
-def send_panel(chat, kb):
-    """Kirim panel, lalu kotak peta. Berurutan dalam satu thread agar kotak selalu di bawah tombol."""
-    def _worker():
-        for extra in ({"text": "⚙️ Panel Gold Run", "reply_markup": kb},
-                      {"text": f"<pre>{fibo_map()}</pre>", "parse_mode": "HTML", "disable_notification": "true"}):
-            try:
-                api("sendMessage", chat_id=chat, **extra)
-            except Exception as ex:
-                print("[PANEL_BG] sendMessage", type(ex).__name__, getattr(ex, "code", ""))
-    threading.Thread(target=_worker, daemon=True).start()
+    box = ["┌── PETA TIMEFRAME FIBO ──┐", *rows, "└" + "─" * 25 + "┘"]
+    return "\n".join(["⚙️ Panel Gold Run", *(f"<code>{line}</code>" for line in box)])
 
 
 def api(method, **data):
@@ -506,12 +498,21 @@ def panel(st, wait=0):
                         kb = keyboard(cfg)
                         st["offset"] = uid
                     print(f"[PANEL] Fast /start -> chat_id={chat}")
-                    send_panel(chat, kb)
+                    _api_bg("sendMessage", chat_id=chat, text="⚙️ Panel Gold Run", reply_markup=kb)
                 else:
                     with STATE_LOCK:
                         st["offset"] = uid
                 continue
             key, _, val = q["data"].partition(":")
+            if key == "map":                        # klik: tampilkan peta, klik lagi: sembunyikan
+                with STATE_LOCK:
+                    kb = keyboard(cfg)
+                    st["offset"] = uid
+                show = "PETA TIMEFRAME" not in msg.get("text", "")
+                _api_bg("answerCallbackQuery", callback_query_id=q["id"])
+                _api_bg("editMessageText", chat_id=chat, message_id=msg["message_id"],
+                        text=panel_text(show), parse_mode="HTML", reply_markup=kb)
+                continue
             note = None
             error = start_error(cfg) if key == "run" else None     # cek data sebelum bot dinyalakan
             with STATE_LOCK:
