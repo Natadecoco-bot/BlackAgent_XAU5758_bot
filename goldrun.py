@@ -31,9 +31,9 @@ STATE_LOCK = threading.Lock()
 CAL_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
 
 
-def http(url, data=None, headers=None):
+def http(url, data=None, headers=None, timeout=20):
     h = {"User-Agent": "Mozilla/5.0 GoldRun", **(headers or {})}
-    with urllib.request.urlopen(urllib.request.Request(url, data=data, headers=h), timeout=20) as r:
+    with urllib.request.urlopen(urllib.request.Request(url, data=data, headers=h), timeout=timeout) as r:
         return r.read()
 
 
@@ -312,7 +312,7 @@ def keyboard(cfg):
 
 def api(method, **data):
     url = f"https://api.telegram.org/bot{os.getenv('TELEGRAM_BOT_TOKEN', '')}/{method}"
-    return json.loads(http(url, urllib.parse.urlencode(data).encode()) or b"{}")
+    return json.loads(http(url, urllib.parse.urlencode(data).encode(), timeout=8) or b"{}")
 
 
 def ensure_polling():
@@ -323,68 +323,88 @@ def ensure_polling():
         print("[WEBHOOK]", type(ex).__name__, getattr(ex, "code", ""))
 
 
-def panel(st, wait=2):
-    """Baca /start dan klik tombol. Hanya chat di TELEGRAM_CHAT_IDS. Return True jika ada aktivitas."""
+def _api_bg(method, **data):
+    def _worker():
+        try:
+            api(method, **data)
+        except Exception as ex:
+            print("[PANEL_BG]", method, type(ex).__name__, getattr(ex, "code", ""))
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+def panel(st, wait=0):
+    """Baca /start dan klik tombol secepat mungkin. Hanya chat di TELEGRAM_CHAT_IDS. Return True jika ada aktivitas."""
     allowed = {x.strip() for x in os.getenv("TELEGRAM_CHAT_IDS", "").split(",") if x.strip()}
     try:
-        res = api("getUpdates", offset=st.get("offset", 0), timeout=wait)
+        res = api("getUpdates", offset=st.get("offset", 0), timeout=wait, allowed_updates='["message","callback_query"]')
         updates = res.get("result", [])
     except Exception as ex:
         print("[PANEL]", type(ex).__name__, getattr(ex, "code", ""))
         return False
-    cfg = st["cfg"] = {**DEFAULT, **st.get("cfg", {})}
+    with STATE_LOCK:
+        cfg = st["cfg"] = {**DEFAULT, **st.get("cfg", {})}
     used = False
     for u in updates:
-        st["offset"] = u["update_id"] + 1
+        uid = u["update_id"] + 1
         q = u.get("callback_query")
         msg = q["message"] if q else u.get("message", {})
         chat = str(msg.get("chat", {}).get("id", ""))
         if not chat:
+            with STATE_LOCK:
+                st["offset"] = uid
             continue
         if allowed and chat not in allowed:
             print(f"[PANEL] Abaikan chat_id={chat} (tidak ada di TELEGRAM_CHAT_IDS={sorted(allowed)})")
+            with STATE_LOCK:
+                st["offset"] = uid
             continue
         used = True
         try:
             if not q:
                 cmd = msg.get("text", "").strip().split()[0].split("@")[0].lower() if msg.get("text") else ""
                 if cmd in ("/start", "/panel"):
-                    print(f"[PANEL] Menerima {cmd} dari chat_id={chat}, jeda 2 detik...")
-                    time.sleep(2)
-                    api("sendMessage", chat_id=chat, text="⚙️ Panel Gold Run", reply_markup=keyboard(cfg))
+                    with STATE_LOCK:
+                        kb = keyboard(cfg)
+                        st["offset"] = uid
+                    print(f"[PANEL] Fast /start -> chat_id={chat}")
+                    _api_bg("sendMessage", chat_id=chat, text="⚙️ Panel Gold Run", reply_markup=kb)
+                else:
+                    with STATE_LOCK:
+                        st["offset"] = uid
                 continue
             key, _, val = q["data"].partition(":")
-            if key in ("xau", "of", "smc"):
-                cfg[key] = not cfg[key]
-                cfg["running"] = False  # perlu klik Jalankan Bot lagi setelah ubah setting
-            elif (key == "tf" and val in TFS) or (key == "style" and val in STYLES):
-                if key == "tf" and val != cfg["tf"]:
+            with STATE_LOCK:
+                if key in ("xau", "of", "smc"):
+                    cfg[key] = not cfg[key]
+                    cfg["running"] = False
+                elif (key == "tf" and val in TFS) or (key == "style" and val in STYLES):
+                    if key == "tf" and val != cfg["tf"]:
+                        st.update(last=0, wait=0, smc_wait=0)
+                    cfg[key] = val
+                    cfg["running"] = False
+                elif key == "run":
+                    if not cfg["xau"] or not (cfg["of"] or cfg["smc"]):
+                        st["offset"] = uid
+                        _api_bg("answerCallbackQuery", callback_query_id=q["id"],
+                                text="Pilih XAUUSD dan minimal 1 strategi!", show_alert="true")
+                        continue
+                    cfg["running"] = True
                     st.update(last=0, wait=0, smc_wait=0)
-                cfg[key] = val
-                cfg["running"] = False
-            elif key == "run":
-                if not cfg["xau"] or not (cfg["of"] or cfg["smc"]):
-                    try:
-                        api("answerCallbackQuery", callback_query_id=q["id"],
-                            text="Pilih XAUUSD dan minimal 1 strategi!", show_alert=True)
-                    except Exception:
-                        pass
-                    continue
-                cfg["running"] = True
-                st.update(last=0, wait=0, smc_wait=0)
-                strategi = " & ".join(
-                    name for on, name in ((cfg["of"], "Order Flow"), (cfg["smc"], "SMC")) if on
-                )
-                pesan = f'Bot aktif ✅ " {strategi}, {cfg["tf"]}, {cfg["style"]} "'
-                api("sendMessage", chat_id=chat, text=pesan)
-            try:
-                api("answerCallbackQuery", callback_query_id=q["id"], text="Tersimpan")
-            except Exception:
-                pass                                     # klik lama tidak bisa dijawab lagi
-            api("editMessageReplyMarkup", chat_id=chat, message_id=msg["message_id"], reply_markup=keyboard(cfg))
+                    strategi = " & ".join(
+                        name for on, name in ((cfg["of"], "Order Flow"), (cfg["smc"], "SMC")) if on
+                    )
+                    pesan = f'Bot aktif ✅ " {strategi}, {cfg["tf"]}, {cfg["style"]} "'
+                    _api_bg("sendMessage", chat_id=chat, text=pesan)
+                kb = keyboard(cfg)
+                st["offset"] = uid
+            _api_bg("answerCallbackQuery", callback_query_id=q["id"], text="Tersimpan")
+            _api_bg("editMessageReplyMarkup", chat_id=chat, message_id=msg["message_id"], reply_markup=kb)
         except Exception as ex:
             print("[PANEL]", type(ex).__name__, getattr(ex, "code", ""))
-    apply_cfg(cfg)
+            with STATE_LOCK:
+                st["offset"] = uid
+    with STATE_LOCK:
+        apply_cfg(cfg)
     return used
 
 
@@ -396,14 +416,16 @@ def save(st):
 
 
 def panel_loop(st):
-    """Thread khusus polling Telegram agar /start selalu dibalas tepat ~2 detik tanpa terhalang fetch candle."""
+    """Thread khusus polling Telegram agar /start dan klik tombol fast-response."""
     while True:
         try:
-            if panel(st, 2):
+            if panel(st, 0):
                 save(st)
+            else:
+                time.sleep(0.25)
         except Exception as ex:
             print("[PANEL_LOOP]", type(ex).__name__, ex)
-            time.sleep(2)
+            time.sleep(0.5)
 
 
 def run(loop=False):
@@ -415,15 +437,17 @@ def run(loop=False):
     st = json.loads(STATE.read_text()) if STATE.exists() else {}
     apply_cfg({**DEFAULT, **st.get("cfg", {})})
     if loop:
-        print("[BOT] Mode --loop aktif (thread panel terpisah). Menunggu /start (jeda 2 detik)...")
+        print("[BOT] Mode --loop aktif (thread panel terpisah). Menunggu /start (respon langsung)...")
         t = threading.Thread(target=panel_loop, args=(st,), daemon=True)
         t.start()
     if not loop:
-        if panel(st, 2):                                 # tetap dengar sebentar agar klik berikutnya cepat
-            until = time.time() + 45
+        if panel(st, 0):
+            until = time.time() + 15
             while time.time() < until:
-                if panel(st, 2):
-                    until = time.time() + 45
+                if panel(st, 0):
+                    until = time.time() + 15
+                else:
+                    time.sleep(0.25)
         save(st)
     while True:
         try:
