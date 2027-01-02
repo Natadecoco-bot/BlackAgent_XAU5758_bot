@@ -4,14 +4,14 @@ Mode: --once (GitHub/cron) | --loop (VPS, paling cepat) | --test | --backtest
 Env : TWELVEDATA_API_KEY, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_IDS, ACCOUNT_EQUITY
 Catatan: data tidak memuat spread broker. "Spread guard" memakai perkiraan (jam, news, lonjakan).
 """
-import io, json, os, sys, time, uuid, urllib.parse, urllib.request
+import bisect, io, json, os, sys, time, uuid, urllib.parse, urllib.request
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
 PIP = 0.10
 EQUITY = float(os.getenv("ACCOUNT_EQUITY") or "10000")
 RISK_PCT = float(os.getenv("RISK_PCT") or "0.5")
-SPREAD = float(os.getenv("SPREAD_PIPS") or "1.5")
+SPREAD = float(os.getenv("SPREAD_PIPS") or "4.0")
 RR1, RR2 = 1.0, 1.8                    # TP1 tutup 50%, SL ke entry; sisanya TP2
 SL_MIN, SL_MAX = 25, 60                # pips
 ATR_MIN, ATR_MAX = 10, 60              # pips
@@ -32,7 +32,7 @@ def wib(ts):
     return datetime.fromtimestamp(ts, WIB).strftime("%d/%m %H:%M:%S WIB")
 
 
-def fetch_candles(size=300, end=None):
+def fetch_candles(size=600, end=None):
     q = {"symbol": "XAU/USD", "interval": "5min", "outputsize": size, "timezone": "UTC",
          "apikey": os.environ["TWELVEDATA_API_KEY"], **({"end_date": end} if end else {})}
     d = json.loads(http("https://api.twelvedata.com/time_series?" + urllib.parse.urlencode(q)))
@@ -106,6 +106,7 @@ def guard(c, now, events=()):
 def track(o, x):
     """Return hasil R bersih (sudah memperhitungkan spread sekali)."""
     s, cost = o["s"], SPREAD / (o["risk"] / PIP)
+    rr1, rr2 = o.get("rr1", RR1), o.get("rr2", RR2)
     worst, best = (x["l"], x["h"]) if s == 1 else (x["h"], x["l"])
     if o["status"] == "OPEN":
         if (worst - o["sl"]) * s <= 0:
@@ -115,13 +116,13 @@ def track(o, x):
             o["status"] = "TP1"
     elif (worst - o["entry"]) * s <= 0:
         o["status"] = "BE"
-        return 0.5 * RR1 - cost
+        return 0.5 * rr1 - cost
     if o["status"] == "TP1" and (best - o["tp2"]) * s >= 0:
         o["status"] = "TP2"
-        return 0.5 * (RR1 + RR2) - cost
-    if x["t"] - o["t"] >= 12 * 300:
+        return 0.5 * (rr1 + rr2) - cost
+    if x["t"] - o["t"] >= o.get("hold", 12) * 300:
         now_r = (x["c"] - o["entry"]) * s / o["risk"]
-        r = now_r if o["status"] == "OPEN" else 0.5 * (RR1 + now_r)
+        r = now_r if o["status"] == "OPEN" else 0.5 * (rr1 + now_r)
         o["status"] = "TIME"
         return r - cost
     return None
@@ -149,7 +150,11 @@ def chart(o, c):
         import matplotlib
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt
-        fig, ax = plt.subplots(figsize=(7.2, 7))
+        fig, ax = plt.subplots(figsize=(7.2, 7), facecolor="black")
+        ax.set_facecolor("black")
+        ax.tick_params(colors="white")
+        for side in ax.spines.values():
+            side.set_color("#555555")
         for i, x in enumerate(c[-50:]):
             col = "#26a69a" if x["c"] >= x["o"] else "#ef5350"
             ax.vlines(i, x["l"], x["h"], color=col, lw=1)
@@ -161,9 +166,9 @@ def chart(o, c):
         ax.set_xlim(-1, 66)
         ax.set_xticks([])
         ax.yaxis.tick_right()
-        ax.set_title(f"ORDER FLOW | {o['type']} XAUUSD M5")
+        ax.set_title(f"{o.get('mode', 'ORDER FLOW')} | {o['type']} XAUUSD M5", color="white")
         buf = io.BytesIO()
-        fig.savefig(buf, format="png", dpi=110)
+        fig.savefig(buf, format="png", dpi=110, facecolor="black")
         plt.close(fig)
         return buf.getvalue()
     except Exception as ex:
@@ -198,8 +203,22 @@ def follow_up(o, c):
         "TIME": f"⏱️ 1 jam habis. Tutup di ±{closes[-1]:.2f}."}[o["status"]]
 
 
+def count(st, mode, before, status):
+    """Win = menyentuh TP1, Lose = menyentuh Stoploss."""
+    by = st.setdefault("by", {}).setdefault(mode, [0, 0])
+    if before == "OPEN" and status in ("TP1", "TP2"):
+        st["win"] += 1
+        by[0] += 1
+    elif status == "SL":
+        st["lose"] += 1
+        by[1] += 1
+
+
 def score(st):
-    return f"📊 {st['day']} | Win (TP1): {st['win']} | Lose (SL): {st['lose']} | Trades: {st.get('trades', 0)}"
+    by = st.get("by", {})
+    lines = [f"{m}: Win {by.get(m, [0, 0])[0]} | Lose {by.get(m, [0, 0])[1]}" for m in ("Order Flow", "SMC")]
+    return (f"📊 {st['day']}\n" + "\n".join(lines)
+            + f"\nTotal: Win (TP1) {st['win']} | Lose (SL) {st['lose']}")
 
 
 def new_day(st, now):
@@ -207,10 +226,11 @@ def new_day(st, now):
     if st.get("day") != day:
         if st.get("day") and "win" in st:
             telegram("REKAP HARIAN\n" + score(st))
-        st.update(day=day, win=0, lose=0, trades=0)
+        st.update(day=day, win=0, lose=0, trades=0, by={})
 
 
 def tick(st, c, events, now):
+    smc_tick(st, c, events, now)          # mode SMC berjalan terpisah
     o = st.get("pos")
     if o:
         for x in [x for x in c if x["t"] > max(st.get("last", 0), o["t"])]:
@@ -218,10 +238,7 @@ def tick(st, c, events, now):
             r = track(o, x)
             if o["status"] != before:
                 new_day(st, x["t"] + 300)
-                if before == "OPEN" and o["status"] in ("TP1", "TP2"):
-                    st["win"] += 1
-                elif o["status"] == "SL":
-                    st["lose"] += 1
+                count(st, "Order Flow" if o.get("mode") != "SMC" else "SMC", before, o["status"])
                 telegram(follow_up(o, c) + "\n" + score(st))
             if r is not None:
                 if o["status"] == "SL":
@@ -391,13 +408,216 @@ def orderflow_test():
     telegram("\n".join(out))
 
 
+# ---------- SMC: bias M15/H1, sweep + CHoCH + OB/FVG di M5, konfirmasi M1 ----------
+def fetch_m1(size=30, end=None):
+    q = {"symbol": "XAU/USD", "interval": "1min", "outputsize": size, "timezone": "UTC",
+         "apikey": os.environ["TWELVEDATA_API_KEY"], **({"end_date": end} if end else {})}
+    d = json.loads(http("https://api.twelvedata.com/time_series?" + urllib.parse.urlencode(q)))
+    if "values" not in d:
+        raise RuntimeError(d.get("message", "data M1 kosong"))
+    return {int(datetime.fromisoformat(r["datetime"]).replace(tzinfo=timezone.utc).timestamp()):
+            {k[0]: float(r[k]) for k in ("open", "high", "low", "close")} for r in d["values"]}
+
+
+def structure(c, sec):
+    """1 = struktur bullish (BOS naik terakhir), -1 = bearish, 0 = belum jelas."""
+    bars = {}
+    for x in c:
+        k = x["t"] // sec
+        if k not in bars:
+            bars[k] = dict(x)
+        else:
+            b = bars[k]
+            b["h"], b["l"], b["c"] = max(b["h"], x["h"]), min(b["l"], x["l"]), x["c"]
+    if (c[-1]["t"] + 300) % sec:
+        bars.pop(c[-1]["t"] // sec)             # candle belum lengkap
+    w, hi, lo, trend = list(bars.values()), None, None, 0
+    for i in range(4, len(w)):
+        p = w[i - 2]
+        if p["h"] == max(x["h"] for x in w[i - 4:i + 1]):
+            hi = p["h"]
+        if p["l"] == min(x["l"] for x in w[i - 4:i + 1]):
+            lo = p["l"]
+        if hi is not None and w[i]["c"] > hi:
+            trend = 1
+        elif lo is not None and w[i]["c"] < lo:
+            trend = -1
+    return trend
+
+
+def smc_setup(c):
+    """Return (setup | None, alasan). Logika ditulis untuk BUY; SELL memakai harga yang dicerminkan."""
+    hm = datetime.fromtimestamp(c[-1]["t"] + 300, WIB).hour
+    if hm < 14:
+        return None, "di luar sesi London/New York"
+    s = structure(c, 900)
+    if not s or structure(c, 3600) == -s:
+        return None, "bias M15/H1 belum searah"
+    w = c[-150:]
+    if s == -1:
+        w = [{"t": x["t"], "o": -x["o"], "h": -x["l"], "l": -x["h"], "c": -x["c"]} for x in w]
+    n, x, a = len(w), w[-1], atr(w)
+    for j in range(n - 4, n - 30, -1):
+        level = min(k["l"] for k in w[j - 20:j])
+        if not (w[j]["l"] < level < w[j]["c"]):
+            continue                                            # bukan liquidity sweep
+        minor = max(k["h"] for k in w[j - 6:j])
+        k = next((i for i in range(j + 1, n - 1) if w[i]["c"] > minor), None)
+        if k is None or any(w[i]["c"] < w[j]["l"] for i in range(j + 1, n - 1)):
+            continue                                            # belum CHoCH / sudah batal
+        poi, kind, ready = None, "OB", k
+        for i in range(k - 1, j - 1, -1):
+            if w[i]["c"] < w[i]["o"]:
+                poi = (w[i]["l"], w[i]["h"])
+                break
+        if poi is None:
+            for m in range(j + 1, min(k + 1, n - 2)):
+                if w[m + 1]["l"] > w[m - 1]["h"]:
+                    poi, kind, ready = (w[m - 1]["h"], w[m + 1]["l"]), "FVG", max(k, m + 1)
+        if poi is None or any(w[i]["l"] <= poi[1] for i in range(ready + 1, n - 1)):
+            continue                                            # tidak ada POI / sudah diretest
+        if ready >= n - 1 or not (x["l"] <= poi[1] and x["c"] > poi[0]):
+            continue
+        top = max(k_["h"] for k_ in w[k:n - 1])
+        depth = (top - x["l"]) / (top - w[j]["l"]) if top > w[j]["l"] else 0
+        entry = x["c"]
+        risk = max(entry - (w[j]["l"] - SPREAD * PIP - 0.1 * a), 25 * PIP)
+        if risk > 100 * PIP:
+            return None, "SL SMC terlalu jauh"
+        liq = (max(k_["h"] for k_ in w) - entry) / risk
+        rr2 = round(liq, 1) if 2.5 <= liq <= 5 else 3.0
+        price, edge = entry * s, w[j]["l"] * s
+        return {"mode": "SMC", "s": s, "type": "BUY" if s == 1 else "SELL", "t": x["t"], "key": str(w[j]["t"]),
+                "entry": round(price, 2), "risk": risk, "sl": round(price - s * risk, 2),
+                "tp1": round(price + s * risk * 2, 2), "tp2": round(price + s * risk * rr2, 2),
+                "rr1": 2.0, "rr2": rr2, "hold": 48, "status": "OPEN",
+                "lot": int(EQUITY * RISK_PCT / 100 / ((risk / PIP + SPREAD) * 10) * 100) / 100,
+                "why": (f"bias M15 {'bullish' if s == 1 else 'bearish'}, sweep {edge:.2f}, CHoCH M5, retest {kind}"
+                        + (", masuk zona OTE" if 0.618 <= depth <= 0.79 else ""))}, "OK"
+    return None, "belum ada sweep + CHoCH + retest POI"
+
+
+def m1_confirm(m1, o):
+    """Micro-CHoCH atau rejection di M1 pada akhir candle M5 pemicu."""
+    rows = [m1[t] for t in sorted(m1) if t < o["t"] + 300][-6:]
+    if len(rows) < 6:
+        return False
+    x, s = rows[-1], o["s"]
+    if s == 1 and x["c"] > max(k["h"] for k in rows[1:-1]):
+        return True
+    if s == -1 and x["c"] < min(k["l"] for k in rows[1:-1]):
+        return True
+    rng = x["h"] - x["l"]
+    wick = min(x["o"], x["c"]) - x["l"] if s == 1 else x["h"] - max(x["o"], x["c"])
+    return rng > 0 and wick >= 0.5 * rng and (x["c"] - x["o"]) * s > 0
+
+
+def smc_message(o, now):
+    lot = f"{o['lot']:.2f}" if o["lot"] >= 0.01 else "modal terlalu kecil, LEWATI"
+    return (f"🧠 SINYAL MASUK\nMode : SMC\n{o['type']} XAUUSD\n🟡 Entry: ±{o['entry']:.2f}\n🔴 SL: {o['sl']:.2f}\n"
+            f"🟢 TP1: {o['tp1']:.2f} (2R, tutup 50%)\n🟢 TP2: {o['tp2']:.2f} ({o['rr2']}R)\nLot: {lot}\n"
+            f"Alasan: {o['why']}, konfirmasi M1\n⛔ Jangan entry jika spread >5 pips atau harga sudah jauh >5 pips.\n"
+            f"Dikirim {wib(now)}\n⚠️ DEMO dulu: belum terbukti.")
+
+
+def smc_tick(st, c, events, now):
+    o = st.get("smc")
+    if o:
+        for x in [x for x in c if x["t"] > max(st.get("last", 0), o["t"])]:
+            before = o["status"]
+            r = track(o, x)
+            if o["status"] != before:
+                new_day(st, x["t"] + 300)
+                count(st, "SMC", before, o["status"])
+                text = {"SL": f"⛔ kena SL {o['sl']:.2f}. Struktur setup batal.\nJangan Entry, tunggu sinyal baru.",
+                        "TP1": f"🎯 kena TP1 {o['tp1']:.2f}. Tutup 50%, geser SL ke entry.\n"
+                               + ("✅ LANJUT sisa: struktur M15 masih searah." if structure(c, 900) == o["s"]
+                                  else "💰 TUTUP KEUNTUNGAN: struktur M15 tidak searah."),
+                        "TP2": f"🎯 kena TP2 {o['tp2']:.2f}.\n💰 TUTUP KEUNTUNGAN: target likuiditas tercapai.",
+                        "BE": "➖ sisa posisi kembali ke entry. Tutup.",
+                        "TIME": f"⏱️ 4 jam habis. Tutup di ±{x['c']:.2f}."}[o["status"]]
+                telegram(f"Mode : SMC\n{o['type']} @ {o['entry']:.2f}: {text}\n" + score(st))
+            if r is not None:
+                if o["status"] == "SL":
+                    st["smc_wait"] = x["t"] + 300 + COOLDOWN_SEC
+                st["smc"] = o = None
+                break
+    new_day(st, now)
+    if o or now - (c[-1]["t"] + 300) > 600 or now < st.get("smc_wait", 0) or guard(c, now, events):
+        return
+    new, why = smc_setup(c)
+    if not new or new["key"] == st.get("smc_done"):
+        return
+    try:
+        if not m1_confirm(fetch_m1(30), new):
+            print("[SMC] menunggu konfirmasi M1")
+            return
+    except Exception as ex:
+        print("[SMC] M1 gagal", type(ex).__name__, ex)
+        return
+    st["smc"], st["smc_done"] = new, new["key"]
+    other = st.get("pos")
+    warn = ("⚠️ Arah BERLAWANAN dengan posisi Order Flow yang masih terbuka.\n"
+            if other and other["s"] != new["s"] else "")
+    telegram(warn + smc_message(new, time.time()))
+    png = chart(new, c)
+    if png:
+        telegram("Grafik sinyal (Mode : SMC)", png, silent=True)
+
+
+def smc_test():
+    c = history(5)
+    m1, end = {}, None
+    for _ in range(17):                                   # sekitar 2-3 bulan candle M1
+        part = fetch_m1(5000, end)
+        if not part or (m1 and min(part) >= min(m1)):
+            break
+        m1.update(part)
+        end = datetime.fromtimestamp(min(part), timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        time.sleep(10)
+    first = max(min(m1), c[300]["t"])
+    cut_t = first + (c[-1]["t"] - first) * 0.7
+    keys = sorted(m1)
+    o, wait, done, res = None, 0, None, []
+    for i in range(600, len(c)):
+        x = c[i]
+        if x["t"] < first:
+            continue
+        if o:
+            r = track(o, x)
+            if r is not None:
+                res.append((o["t"], r))
+                if o["status"] == "SL":
+                    wait = x["t"] + 300 + COOLDOWN_SEC
+                o = None
+        w = c[i - 599:i + 1]
+        if not o and x["t"] + 300 >= wait and not guard(w, x["t"] + 300):
+            new, _ = smc_setup(w)
+            if new and new["key"] != done:
+                p = bisect.bisect_left(keys, new["t"] + 300)
+                if m1_confirm({t: m1[t] for t in keys[max(0, p - 6):p]}, new):
+                    o, done = new, new["key"]
+    out = [f"UJI SMC {wib(first)} s/d {wib(c[-1]['t'])} (tanpa news)"]
+    for label, part in (("Latih", [r for t, r in res if t < cut_t]), ("UJI", [r for t, r in res if t >= cut_t])):
+        out.append(f"{label}: {len(part)} trade, winrate {sum(r > 0 for r in part) / len(part):.0%}, "
+                   f"total {sum(part):+.1f}R" if part else f"{label}: 0 trade")
+    telegram("\n".join(out))
+
+
 if __name__ == "__main__":
     if "--backtest" in sys.argv:
         orderflow_test()
+    elif "--smc" in sys.argv:
+        smc_test()
     elif "--orderflow" in sys.argv:
         orderflow_test()
     elif "--test" in sys.argv:
         c = fetch_candles()
+        p = c[-1]["c"]
+        demo = {"mode": "CONTOH, BUKAN SINYAL", "type": "BUY", "entry": p, "sl": p - 3, "tp1": p + 3, "tp2": p + 5.4}
+        png = chart(demo, c)
+        if png:
+            telegram(f"Grafik candle asli s/d {wib(c[-1]['t'] + 300)}. Garis hanya CONTOH, BUKAN SINYAL.", png)
         telegram(f"✅ Tes: data masuk, XAUUSD {c[-1]['c']:.2f}\nStatus guard: {guard(c, time.time()) or 'lolos'}\n"
                  f"Sinyal sekarang: hanya dari order flow (filtered)")
         try:
